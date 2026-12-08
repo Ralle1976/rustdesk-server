@@ -1,16 +1,13 @@
 use hbb_common::{
     bytes::{Bytes, BytesMut},
     bytes_codec::BytesCodec,
-    futures_util::{
-        sink::SinkExt,
-        stream::StreamExt,
-    },
+    futures_util::{sink::SinkExt, stream::StreamExt},
     protobuf::Message,
-    rendezvous_proto::{RequestRelay, RendezvousMessage},
+    rendezvous_proto::{RendezvousMessage, RequestRelay},
+    timeout,
     tokio::io::{AsyncReadExt, AsyncWriteExt},
     tokio::net::TcpStream,
     tokio_util::codec::Encoder,
-    timeout,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::process::{Child, Command};
@@ -93,6 +90,9 @@ fn non_loopback_ipv4() -> IpAddr {
 
 async fn start_hbbr() -> Relay {
     let port = reserve_ports();
+    // Resolve the source address before spawning, so a routing failure cannot
+    // leave an unowned hbbr child behind.
+    let ip = non_loopback_ipv4();
 
     let dir = TempDir::new().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
@@ -101,7 +101,6 @@ async fn start_hbbr() -> Relay {
         .current_dir(dir.path())
         .spawn()
         .unwrap();
-    let ip = non_loopback_ipv4();
     let addr: SocketAddr = SocketAddr::new(ip, port);
     let ws_addr: SocketAddr = SocketAddr::new(ip, port + 2);
     let mut relay = Relay {
@@ -111,9 +110,10 @@ async fn start_hbbr() -> Relay {
         _dir: dir,
     };
 
-    // Readiness: hbbr accepts connections once it is listening.
+    // Readiness: both the relay and the websocket listener must accept before
+    // the test can pair a websocket leg with a tcp leg.
     for _ in 0..50 {
-        if TcpStream::connect(relay.addr).await.is_ok() {
+        if TcpStream::connect(relay.addr).await.is_ok() && websocket_accepts(relay.ws_addr).await {
             return relay;
         }
         if let Ok(Some(status)) = relay.child.try_wait() {
@@ -122,6 +122,19 @@ async fn start_hbbr() -> Relay {
         hbb_common::sleep(0.2).await;
     }
     panic!("hbbr did not start listening within 10s");
+}
+
+async fn websocket_accepts(addr: SocketAddr) -> bool {
+    match TcpStream::connect(addr).await {
+        Ok(stream) => timeout(
+            2_000,
+            tokio_tungstenite::client_async(format!("ws://{addr}"), stream),
+        )
+        .await
+        .map(|result| result.is_ok())
+        .unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 /// rustdesk/rustdesk-server#712: pairing used to lift every message bound on the
@@ -153,7 +166,9 @@ async fn run() {
     // Pair the tcp leg and push a small frame through, so the relay proves the
     // session is live before the bound is exercised.
     let mut leg = TcpStream::connect(relay.addr).await.unwrap();
-    leg.write_all(&framed(&request_relay_msg(uuid))).await.unwrap();
+    leg.write_all(&framed(&request_relay_msg(uuid)))
+        .await
+        .unwrap();
     leg.write_all(&framed(&[9u8; 6])).await.unwrap();
     let got = timeout(5_000, ws.next())
         .await
@@ -195,5 +210,3 @@ async fn run() {
         "hbbr died refusing the oversized session frame"
     );
 }
-
-

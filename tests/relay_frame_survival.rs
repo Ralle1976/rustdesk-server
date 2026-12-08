@@ -1,9 +1,9 @@
 use hbb_common::{
+    timeout,
     tokio::io::{AsyncReadExt, AsyncWriteExt},
     tokio::net::TcpStream,
-    timeout,
 };
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::{Child, Command};
 use tempfile::TempDir;
 
@@ -39,8 +39,23 @@ fn reserve_ports() -> u16 {
     panic!("no free port neighborhood found");
 }
 
+/// hbbr serves the raw relay port for console commands when the peer is on
+/// loopback, so malformed relay input must arrive from a non-loopback source to
+/// reach the frame decoder. The listeners cover every interface, and this
+/// lookup only asks the routing table for its source address — no packet is
+/// sent.
+fn non_loopback_ipv4() -> IpAddr {
+    let socket = std::net::UdpSocket::bind(("0.0.0.0", 0))
+        .expect("no ipv4 networking in the test environment");
+    socket
+        .connect(("192.0.2.1", 80))
+        .expect("no non-loopback route in the test environment");
+    socket.local_addr().expect("local address").ip()
+}
+
 async fn start_hbbr() -> Relay {
     let port = reserve_ports();
+    let addr = SocketAddr::new(non_loopback_ipv4(), port);
 
     let dir = TempDir::new().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
@@ -49,8 +64,11 @@ async fn start_hbbr() -> Relay {
         .current_dir(dir.path())
         .spawn()
         .unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let mut relay = Relay { child, addr, _dir: dir };
+    let mut relay = Relay {
+        child,
+        addr,
+        _dir: dir,
+    };
 
     // Readiness: hbbr accepts connections once it is listening.
     for _ in 0..50 {
