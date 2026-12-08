@@ -32,6 +32,16 @@ spec:
             - containerPort: 21116
               protocol: UDP
             - containerPort: 21118
+          livenessProbe:
+            tcpSocket:
+              port: 21116
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: 21116
+            initialDelaySeconds: 5
+            periodSeconds: 10
 
         # Relay Server (HBBR)
         - name: hbbr
@@ -43,6 +53,16 @@ spec:
           ports:
             - containerPort: 21117
             - containerPort: 21119
+          livenessProbe:
+            tcpSocket:
+              port: 21117
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: 21117
+            initialDelaySeconds: 5
+            periodSeconds: 10
 
       volumes:
         - name: rustdesk-data
