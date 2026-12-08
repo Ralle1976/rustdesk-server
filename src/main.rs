@@ -27,8 +27,9 @@ fn main() -> ResultType<()> {
     );
     init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
-    if port < 3 {
-        bail!("Invalid port");
+    // The websocket listener sits on PORT+2, which must still fit a u16.
+    if !(3..=65533).contains(&port) {
+        bail!("Invalid port: {port} must be between 3 and 65533");
     }
     let bind_addr = parse_bind_address(&get_arg("bind"))?;
     let rmem = get_arg("rmem").parse::<usize>().unwrap_or(RMEM);

@@ -58,6 +58,15 @@ const MAX_RELAY_SESSION_LEN: usize = WS_DEFAULT_MAX_MESSAGE_SIZE;
 const BLACKLIST_FILE: &str = "blacklist.txt";
 const BLOCKLIST_FILE: &str = "blocklist.txt";
 
+/// Websocket listeners always sit two ports above the relay port, so a port
+/// near the end of the range has to be rejected instead of wrapping to a
+/// privileged one.
+fn websocket_port(port: u16) -> ResultType<u16> {
+    port.checked_add(2).ok_or_else(|| {
+        hbb_common::anyhow::anyhow!("Invalid port: {port} must be at most {}", u16::MAX - 2)
+    })
+}
+
 #[tokio::main(flavor = "multi_thread")]
 pub async fn start_with_bind(
     bind_addr: Option<IpAddr>,
@@ -97,7 +106,7 @@ pub async fn start_with_bind(
     );
     let port: u16 = port.parse()?;
     log::info!("Listening on tcp :{}", port);
-    let port2 = port + 2;
+    let port2 = websocket_port(port)?;
     log::info!("Listening on websocket :{}", port2);
     let main_task = async move {
         loop {
@@ -993,5 +1002,14 @@ mod waiter_tests {
         assert!(peers.contains_key("pair"));
         expire_waiter(&mut peers, "pair", &current);
         assert!(!peers.contains_key("pair"));
+    }
+
+    /// Checks that the websocket port never wraps into the privileged range.
+    #[test]
+    fn websocket_port_rejects_ports_that_cannot_hold_port_plus_two() {
+        assert_eq!(websocket_port(21117).unwrap(), 21119);
+        assert_eq!(websocket_port(u16::MAX - 2).unwrap(), u16::MAX);
+        assert!(websocket_port(u16::MAX - 1).is_err());
+        assert!(websocket_port(u16::MAX).is_err());
     }
 }
