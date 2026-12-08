@@ -80,10 +80,13 @@ pub(crate) fn get_expired_time() -> Instant {
 
 #[allow(dead_code)]
 fn parse_server_port(port: &str) -> ResultType<u16> {
-    if port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
         hbb_common::anyhow::bail!("invalid port");
     }
-    port.parse().context("invalid port")
+    let port: u16 = port.parse().context("invalid port")?;
+    // Leading zeros are fine ("080" is port 80); a zero port is not.
+    hbb_common::anyhow::ensure!(port != 0, "invalid port");
+    Ok(port)
 }
 
 #[allow(dead_code)]
@@ -117,12 +120,13 @@ fn validate_server_addr(host: &str) -> ResultType<()> {
         hbb_common::anyhow::bail!("empty server address");
     }
     if let Some(rest) = host.strip_prefix('[') {
-        let (addr, port) = rest
+        let (_, port) = rest
             .split_once("]:")
             .context("invalid bracketed IPv6 address")?;
-        addr.parse::<std::net::Ipv6Addr>()
-            .context("invalid IPv6 address")?;
         parse_server_port(port)?;
+        // Parse the complete endpoint: SocketAddr accepts a numeric scope id
+        // ("[fe80::1%3]:21117") that Ipv6Addr alone rejects.
+        host.parse::<SocketAddr>().context("invalid IPv6 address")?;
         return Ok(());
     }
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -571,9 +575,13 @@ mod tests {
             "127.0.0.1:21117",
             "192.0.2.1",
             "192.0.2.1:21117",
+            "192.0.2.1:080",
+            "relay.example.com:080",
             "2001:db8::1",
             "::1",
             "[2001:db8::1]:21117",
+            "[2001:db8::1]:080",
+            "[fe80::1%3]:21117",
         ] {
             assert!(
                 test_if_valid_server(valid, "relay-servers").is_ok(),
@@ -597,7 +605,7 @@ mod tests {
             ":21117",
             "relay.example.com:",
             "relay.example.com:0",
-            "relay.example.com:080",
+            "relay.example.com:000",
             "relay.example.com:65536",
             "relay.example.com:abc",
             "relay.example.com:+21117",
@@ -608,7 +616,10 @@ mod tests {
             "256.0.0.1:21117",
             "[2001:db8::1]",
             "[2001:db8::1]:0",
+            "[2001:db8::1]:000",
+            "[2001:db8::1]:+80",
             "[2001:db8::1]:abc",
+            "[fe80::1%eth0]:21117",
             "[not-an-ip]:21117",
             "[::1",
             "http://relay.example.com:21117",
@@ -629,13 +640,13 @@ mod tests {
 
         assert_eq!(
             get_servers(
-                "relay.example.invalid:21117, 192.0.2.1:21117, [2001:db8::1]:21117, bad:0, ",
+                "relay.example.invalid:21117, 192.0.2.1:080, [fe80::1%3]:21117, bad:0, ",
                 "relay-servers"
             ),
             vec![
                 "relay.example.invalid:21117",
-                "192.0.2.1:21117",
-                "[2001:db8::1]:21117",
+                "192.0.2.1:080",
+                "[fe80::1%3]:21117",
             ]
         );
     }
