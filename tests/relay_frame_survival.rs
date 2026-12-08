@@ -23,21 +23,7 @@ impl Drop for Relay {
 
 /// The spawned relay also listens on port + 2 (websocket), so a whole free
 /// neighborhood is reserved instead of a single port.
-fn reserve_ports() -> u16 {
-    for _ in 0..10 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let neighborhood = [port - 1, port, port + 1, port + 2];
-        if neighborhood
-            .iter()
-            .all(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
-        {
-            return port;
-        }
-    }
-    panic!("no free port neighborhood found");
-}
+mod common;
 
 /// hbbr serves the raw relay port for console commands when the peer is on
 /// loopback, so malformed relay input must arrive from a non-loopback source to
@@ -54,7 +40,7 @@ fn non_loopback_ipv4() -> IpAddr {
 }
 
 async fn start_hbbr() -> Relay {
-    let port = reserve_ports();
+    let port = common::reserve_ports();
     let addr = SocketAddr::new(non_loopback_ipv4(), port);
 
     let dir = TempDir::new().unwrap();

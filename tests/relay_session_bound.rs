@@ -59,21 +59,7 @@ async fn ws_client(addr: SocketAddr) -> tokio_tungstenite::WebSocketStream<TcpSt
 
 /// The spawned relay also listens on port + 2 (websocket), so a whole free
 /// neighborhood is reserved instead of a single port.
-fn reserve_ports() -> u16 {
-    for _ in 0..10 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let neighborhood = [port - 1, port, port + 1, port + 2];
-        if neighborhood
-            .iter()
-            .all(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
-        {
-            return port;
-        }
-    }
-    panic!("no free port neighborhood found");
-}
+mod common;
 
 /// hbbr serves the raw relay port for console commands when the peer is on
 /// loopback, so a relay leg must arrive from a non-loopback source to reach the
@@ -89,7 +75,7 @@ fn non_loopback_ipv4() -> IpAddr {
 }
 
 async fn start_hbbr() -> Relay {
-    let port = reserve_ports();
+    let port = common::reserve_ports();
     // Resolve the source address before spawning, so a routing failure cannot
     // leave an unowned hbbr child behind.
     let ip = non_loopback_ipv4();

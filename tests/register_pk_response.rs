@@ -111,37 +111,31 @@ fn isolated_command(program: &str) -> Command {
     command
 }
 
-/// The spawned hbbs listens on tcp port-1, tcp/udp port and tcp/websocket
-/// port+2, so a whole free neighborhood is reserved instead of a single port.
-fn reserve_ports() -> u16 {
-    for _ in 0..10 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let neighborhood = [port - 1, port, port + 1, port + 2];
-        if neighborhood
-            .iter()
-            .all(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
-            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
-        {
-            return port;
-        }
-    }
-    panic!("no free port neighborhood found");
-}
+mod common;
 
 async fn start_hbbs() -> Server {
     // A port can be taken between the reservation and the child binding it, so
     // a child that dies during startup is retried with a fresh neighborhood.
+    let mut last_log = String::new();
     for _ in 0..3 {
-        let port = reserve_ports();
+        let port = common::reserve_ports();
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("db_v2.sqlite3");
+        let log_path = dir.path().join("hbbs.log");
         let child = isolated_command(env!("CARGO_BIN_EXE_hbbs"))
             .arg("-p")
             .arg(port.to_string())
             .env("DB_URL", &db_path)
             .current_dir(dir.path())
+            .stdout(std::process::Stdio::from(
+                std::fs::File::create(&log_path).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .unwrap(),
+            ))
             .spawn()
             .unwrap();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -154,8 +148,9 @@ async fn start_hbbs() -> Server {
         if wait_until_ready(&mut server).await {
             return server;
         }
+        last_log = std::fs::read_to_string(&log_path).unwrap_or_default();
     }
-    panic!("hbbs did not start within three attempts");
+    panic!("hbbs did not start within three attempts; last startup log:\n{last_log}");
 }
 
 /// Readiness: hbbs answers a register_peer probe once the udp service is up.
