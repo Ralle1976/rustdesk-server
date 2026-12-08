@@ -112,6 +112,22 @@ fn max_message_kb(arg: &str) -> usize {
     }
 }
 
+/// Applies an `always-use-relay` console argument and returns the new state, or
+/// `None` when the argument is not a toggle value.
+///
+/// The argument must never be interpreted as a relay list: it used to be
+/// broadcast as one, which replaced the configured relays with "Y"/"N" and left
+/// every client pointed at a server that does not exist.
+fn set_always_use_relay(arg: &str) -> Option<bool> {
+    let state = match arg.to_uppercase().as_str() {
+        "Y" => true,
+        "N" => false,
+        _ => return None,
+    };
+    ALWAYS_USE_RELAY.store(state, Ordering::SeqCst);
+    Some(state)
+}
+
 // Store punch hole requests
 use once_cell::sync::Lazy;
 use tokio::sync::Mutex as TokioMutex; // differentiate if needed
@@ -1166,13 +1182,20 @@ impl RendezvousServer {
                 }
             }
             Some("always-use-relay" | "aur") => {
-                if let Some(rs) = fds.next() {
-                    if rs.to_uppercase() == "Y" {
-                        ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
-                    } else {
-                        ALWAYS_USE_RELAY.store(false, Ordering::SeqCst);
+                if let Some(value) = fds.next() {
+                    // The argument is the toggle only, never a relay list: it
+                    // used to be broadcast as one, which replaced the
+                    // configured relays with "Y"/"N".
+                    match set_always_use_relay(value) {
+                        Some(state) => res = format!("ALWAYS_USE_RELAY: {state:?}\n"),
+                        None => {
+                            let _ = writeln!(
+                                res,
+                                "usage: always-use-relay <Y|N>\nALWAYS_USE_RELAY: {:?}",
+                                ALWAYS_USE_RELAY.load(Ordering::SeqCst)
+                            );
+                        }
                     }
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
                 } else {
                     let _ = writeln!(
                         res,
@@ -1522,6 +1545,26 @@ mod tests {
         assert_eq!(max_message_kb("abc"), DEFAULT_MAX_MESSAGE_KB);
         assert_eq!(max_message_kb("256"), 256);
         assert_eq!(max_message_kb(&usize::MAX.to_string()), MAX_MESSAGE_KB_CAP);
+    }
+
+    #[test]
+    fn always_use_relay_takes_only_a_toggle_and_leaves_relays_alone() {
+        assert_eq!(set_always_use_relay("Y"), Some(true));
+        assert_eq!(set_always_use_relay("y"), Some(true));
+        assert_eq!(set_always_use_relay("N"), Some(false));
+        assert_eq!(set_always_use_relay("n"), Some(false));
+
+        // A rejected value must not change the state; the old code treated
+        // everything but "Y" as "N".
+        assert_eq!(set_always_use_relay("Y"), Some(true));
+        assert_eq!(set_always_use_relay("maybe"), None);
+        assert!(ALWAYS_USE_RELAY.load(Ordering::SeqCst));
+
+        // Relay servers are only ever replaced through `relay-servers`.
+        assert_eq!(set_always_use_relay("relay.example.invalid:21117"), None);
+        assert!(ALWAYS_USE_RELAY.load(Ordering::SeqCst));
+
+        assert_eq!(set_always_use_relay("N"), Some(false));
     }
 
     #[test]

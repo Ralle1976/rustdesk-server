@@ -13,6 +13,12 @@ documented here, newest first.
 
 ### Fixed
 
+- hbbs: the `always-use-relay` runtime console command no longer replaces the
+  configured relay list with its own toggle argument. Every client was pointed
+  at a relay literally named `Y` after the documented
+  `printf 'always-use-relay Y' | nc 127.0.0.1 21115`; the command now only
+  flips the flag, reports the new state, and rejects anything but `Y`/`N`
+  without changing it.
 - hbbs: answer `RegisterPk` with an explicit response instead of dropping
   invalid requests silently, so clients see a definite rejection.
 - hbbs: persist a peer registration before publishing the cached peer. A
@@ -30,7 +36,17 @@ documented here, newest first.
 
 - Integration tests that run the real `hbbs` and `hbbr` binaries: explicit
   `RegisterPk` responses including storage-failure retry semantics, relay
-  frame survival under malformed input, and the session bound on paired
-  relay legs.
+  frame survival under malformed input, the session bound on paired relay
+  legs, and the `always-use-relay` console command leaving the relay list
+  untouched.
 - Liveness and readiness probes for `hbbs` (port 21116) and `hbbr`
   (port 21117) in the Kubernetes example deployment.
+
+### Changed
+
+- `src/common.rs` is split into `common/{addr,args,keys,listen,updates}.rs`
+  behind the existing `crate::common::*` re-exports; no behaviour change.
+- The integration tests share one port reservation helper that scans outside
+  the Windows ephemeral range, where WinNAT/Hyper-V reserve blocks that refuse
+  a UDP bind, and they capture the spawned server's output so a failed start
+  reports the server's own log.
