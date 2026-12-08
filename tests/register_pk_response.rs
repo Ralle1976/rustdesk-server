@@ -3,19 +3,25 @@ use hbb_common::{
     rendezvous_proto::{
         register_pk_response, rendezvous_message, RegisterPeer, RegisterPk, RendezvousMessage,
     },
-    tokio::net::UdpSocket,
     timeout,
+    tokio::net::UdpSocket,
 };
-use std::net::SocketAddr;
-use std::process::{Child, Command};
+use sqlx::{Connection, Executor, SqliteConnection};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    process::{Child, Command},
+};
 use tempfile::TempDir;
 
 const TEST_ID: &str = "testpeer01";
+const FAILED_INSERT_TRIGGER: &str = "forced_insert_failure";
 
 /// Kills hbbs before the temporary working directory goes away.
 struct Server {
     child: Child,
     addr: SocketAddr,
+    db_path: PathBuf,
     _dir: TempDir,
 }
 
@@ -89,8 +95,24 @@ async fn recv_register_pk_result(
     panic!("hbbs never answered register_pk");
 }
 
-/// The spawned hbbs also listens on neighbouring ports (-1, +1, +2), so a whole
-/// free neighborhood is reserved instead of a single port.
+/// hbbs reads DB_URL from the environment, so inherited aliases must not leak
+/// the test registration into a database outside the temporary directory.
+fn isolated_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .map(|key| key.to_uppercase().replace('_', "-") == "DB-URL")
+            .unwrap_or(false)
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+/// The spawned hbbs listens on tcp port-1, tcp/udp port and tcp/websocket
+/// port+2, so a whole free neighborhood is reserved instead of a single port.
 fn reserve_ports() -> u16 {
     for _ in 0..10 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -100,6 +122,7 @@ fn reserve_ports() -> u16 {
         if neighborhood
             .iter()
             .all(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
         {
             return port;
         }
@@ -108,26 +131,42 @@ fn reserve_ports() -> u16 {
 }
 
 async fn start_hbbs() -> Server {
-    let port = reserve_ports();
+    // A port can be taken between the reservation and the child binding it, so
+    // a child that dies during startup is retried with a fresh neighborhood.
+    for _ in 0..3 {
+        let port = reserve_ports();
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("db_v2.sqlite3");
+        let child = isolated_command(env!("CARGO_BIN_EXE_hbbs"))
+            .arg("-p")
+            .arg(port.to_string())
+            .env("DB_URL", &db_path)
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut server = Server {
+            child,
+            addr,
+            db_path,
+            _dir: dir,
+        };
+        if wait_until_ready(&mut server).await {
+            return server;
+        }
+    }
+    panic!("hbbs did not start within three attempts");
+}
 
-    let dir = TempDir::new().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
-        .arg("-p")
-        .arg(port.to_string())
-        .current_dir(dir.path())
-        .spawn()
-        .unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let server = Server { child, addr, _dir: dir };
-
-    // Readiness: hbbs answers a register_peer probe once the udp service is up.
+/// Readiness: hbbs answers a register_peer probe once the udp service is up.
+async fn wait_until_ready(server: &mut Server) -> bool {
     let probe_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let probe = register_peer_msg("readiness-probe");
     for _ in 0..40 {
-        probe_socket
-            .send_to(&probe, server.addr)
-            .await
-            .unwrap();
+        if let Ok(Some(_)) = server.child.try_wait() {
+            return false;
+        }
+        probe_socket.send_to(&probe, server.addr).await.unwrap();
         let mut buf = [0u8; 1024];
         if let Ok(Ok((n, _))) = timeout(500, probe_socket.recv_from(&mut buf)).await {
             if let Ok(parsed) = RendezvousMessage::parse_from_bytes(&buf[..n]) {
@@ -135,12 +174,38 @@ async fn start_hbbs() -> Server {
                     parsed.union,
                     Some(rendezvous_message::Union::RegisterPeerResponse(_))
                 ) {
-                    return server;
+                    return true;
                 }
             }
         }
     }
-    panic!("hbbs did not answer a register_peer probe within 20s");
+    false
+}
+
+async fn open_db(path: &std::path::Path) -> SqliteConnection {
+    SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap()
+}
+
+async fn set_insert_trigger(db: &mut SqliteConnection, enabled: bool) {
+    let statement = if enabled {
+        format!(
+            "create trigger {FAILED_INSERT_TRIGGER} before insert on peer \
+             begin select raise(abort, 'forced insert failure'); end"
+        )
+    } else {
+        format!("drop trigger {FAILED_INSERT_TRIGGER}")
+    };
+    db.execute(statement.as_str()).await.unwrap();
+}
+
+async fn stored_pk(db: &mut SqliteConnection, id: &str) -> Option<Vec<u8>> {
+    sqlx::query_scalar::<_, Vec<u8>>("select pk from peer where id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .unwrap()
 }
 
 /// rustdesk/rustdesk-server#733: every RegisterPk must get an explicit
@@ -158,29 +223,69 @@ fn register_pk_requests_are_answered_explicitly() {
 async fn run() {
     let server = start_hbbs().await;
     let addr = server.addr;
+    let mut db = open_db(&server.db_path).await;
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
     // An unknown peer is asked to register its key.
     let request_pk = recv_register_peer(&socket, addr, &register_peer_msg(TEST_ID)).await;
     assert!(request_pk, "hbbs did not ask an unknown peer for its key");
 
-    // A RegisterPk with empty uuid/pk is rejected explicitly, not dropped.
-    let result = recv_register_pk_result(&socket, addr, &register_pk_msg(TEST_ID, &[], &[9u8; 32]))
-        .await;
+    // A RegisterPk with an empty uuid is rejected explicitly, not dropped.
+    let result =
+        recv_register_pk_result(&socket, addr, &register_pk_msg(TEST_ID, &[], &[9u8; 32])).await;
     assert_eq!(
         result,
         register_pk_response::Result::INVALID_ID_FORMAT,
-        "hbbs dropped a register_pk with empty uuid/pk instead of rejecting it"
+        "hbbs dropped a register_pk with empty uuid instead of rejecting it"
     );
 
-    // A well-formed registration succeeds.
+    // The same holds for an empty key with a nonempty uuid.
+    let result =
+        recv_register_pk_result(&socket, addr, &register_pk_msg(TEST_ID, &[7u8; 16], &[])).await;
+    assert_eq!(
+        result,
+        register_pk_response::Result::INVALID_ID_FORMAT,
+        "hbbs dropped a register_pk with empty pk instead of rejecting it"
+    );
+
+    // A storage failure must be reported and must not publish the registration:
+    // the cached uuid/pk would otherwise make an identical retry a no-op.
+    set_insert_trigger(&mut db, true).await;
     let result = recv_register_pk_result(
         &socket,
         addr,
         &register_pk_msg(TEST_ID, &[7u8; 16], &[9u8; 32]),
     )
     .await;
-    assert_eq!(result, register_pk_response::Result::OK);
+    assert_eq!(
+        result,
+        register_pk_response::Result::SERVER_ERROR,
+        "hbbs masked a failed database insert with a success reply"
+    );
+    assert_eq!(
+        stored_pk(&mut db, TEST_ID).await,
+        None,
+        "the failed registration was persisted nevertheless"
+    );
+
+    // The identical retry succeeds and is persisted.
+    set_insert_trigger(&mut db, false).await;
+    let result = recv_register_pk_result(
+        &socket,
+        addr,
+        &register_pk_msg(TEST_ID, &[7u8; 16], &[9u8; 32]),
+    )
+    .await;
+    assert_eq!(
+        result,
+        register_pk_response::Result::OK,
+        "hbbs answered a retry after a storage failure with an error"
+    );
+    assert_eq!(
+        stored_pk(&mut db, TEST_ID).await,
+        Some(vec![9u8; 32]),
+        "hbbs answered OK for a registration it never persisted"
+    );
 
     // So hbbs stops asking for the key.
     let request_pk = recv_register_peer(&socket, addr, &register_peer_msg(TEST_ID)).await;
