@@ -40,25 +40,32 @@ Duration starts when the pair forms, not at the first activity tick.
   records pair-up and pair-down (insert in `make_pair_`, remove after
   `relay()` returns) and the console command joins it with the existing USAGE
   map instead of duplicating counters into the relay hot loop. Snapshots are
-  taken one map at a time; holding a read guard across the next lock would
-  queue behind a relay-tick writer and could deadlock (tokio RwLock is not
-  reentrant).
+  taken one map at a time: a read guard held across the next lock would queue
+  the console behind relay-tick writers (write-preferring tokio RwLock), so
+  the console could stall while relay ticks run.
 - **Handling/UX:** loopback-only console, same transport operators already use
   (`nc 127.0.0.1 21117`), help text lists `sessions(s)`. No restart needed; the
   view reflects pairing and closing in real time.
-- **Security/zero-leak:** the command binds to the existing loopback-only
-  console transport (`src/common/listen.rs` routes only `ip.is_loopback()`);
-  it exposes the same address information `usage` already exposes to a
-  loopback peer, plus the pair ids those waiting legs already announced
-  themselves. No new user data is logged. Tests use loopback and RFC 5737
-  documentation addresses only.
-- **QA:** 2 unit tests (help lists the command; the command lists active,
-  bare and waiting legs with the joined numbers) plus a real-binary
-  integration test that parks a websocket leg, pairs a tcp leg, pushes probe
-  and 64 KiB payloads past a usage tick, asserts the session line carries both
-  leg addresses and real traffic numbers, and that the view empties when the
-  legs close. Negative proof: on a fresh relay `sessions` answers empty and
-  `h` lists the command.
+- **Security/zero-leak:** the command answers only on the loopback console
+  transports: the dedicated console listener binds `127.0.0.1`
+  (`src/common/listen.rs`), and loopback connections to the relay port reach
+  the console arm only via `relay_server.rs::handle_connection`
+  (`!ws && ip.is_loopback()`). It exposes the same address information
+  `usage` already exposes to a loopback peer, plus the pair ids those waiting
+  legs announced themselves. No new user data is logged. Unit tests use RFC
+  5737/3849 documentation addresses; the real-binary integration test binds
+  `hbbr` to every interface and connects to the host's non-loopback address,
+  because the pairing path refuses loopback sources.
+- **QA:** 3 unit tests (help lists the command; the command lists active,
+  bare and waiting legs with the joined numbers; an IPv6 session joins its
+  usage numbers through the shared `<ip>:<port>` key format). Real-binary
+  integration test: parks a websocket leg, pairs a tcp leg, pushes probe and
+  64 KiB payloads across a one-second usage window, asserts the session line
+  carries both leg addresses and real traffic numbers (MB and kb/s), verifies
+  the short form `s`, proves the console responsive at every empty-view
+  checkpoint, and proves a non-loopback peer sending `sessions` receives no
+  console output. Negative proof: on a fresh relay the short form answers
+  empty and `h` lists the command.
 - **Deliberate debt:** `src/relay_server.rs` stays a single ~1.2k-line upstream
   module; the code-guard hook blocks on the 500-line governance limit. Same
   rationale as Wave 3 (`rendezvous_server.rs`): splitting an upstream file
@@ -80,16 +87,19 @@ Duration starts when the pair forms, not at the first activity tick.
 
 ## Verification evidence
 
-- `cargo test --locked --all-features`: **45 passed, 0 failed** (43 previous +
-  2 new unit tests); the new integration test passes standalone in ~1.5s
-  (`sessions_console_reports_waiting_and_active_relay_sessions`).
-- `cargo clippy --locked --all-features --all-targets`: no warnings in
-  `src/relay_server.rs` or `tests/relay_sessions_console.rs`; all reported
-  warnings point at pre-existing upstream code (left untouched per editing
-  hygiene).
+- `cargo test --locked --all-features` (Docker `rust:1-bookworm`; the local
+  Windows rustc crashes while linking hbbs): **47 passed, 0 failed** across
+  12 suites (37 unit + 10 integration tests), including the 3 `sessions`
+  unit tests and the real-binary integration test
+  `sessions_console_reports_waiting_and_active_relay_sessions` (~1.5s).
+- `cargo clippy --locked --all-features --all-targets`: exits clean; the only
+  output is pre-existing upstream noise (manifest warnings for unused
+  dependencies `jsonwebtoken`, `machine-uid`, `minreq`, `ping`, and a
+  future-incompat note for `nom` v5) — left untouched per editing hygiene.
 - Zero-leak review of the full diff: no secrets, no absolute local paths, no
-  private IP addresses or hostnames, no AI artifacts. Tests bind loopback only
-  and use RFC 5737 documentation addresses.
+  private IP addresses or hostnames, no AI artifacts. Unit tests use RFC
+  5737/3849 documentation addresses; the integration test binds every
+  interface and drives a non-loopback peer to prove the console denial.
 
 ## Known limitation (cross-test)
 
@@ -98,6 +108,19 @@ parallel unit tests can observe each other's entries. The new unit tests scope
 their assertions to their own entries (and re-check cleanup of exactly their
 own ids) instead of asserting a globally empty map. The integration test
 spawns a fresh `hbbr` binary and is unaffected.
+
+## Accepted residual risks (Stage-4 cross-audit)
+
+- A client-chosen pair id reused by two concurrent sessions can still
+  overwrite the visible entry of the running one (cosmetic in the operator
+  view); since the Stage-4 fix, ending one session can no longer delete the
+  replacement's line (ownership-checked removal).
+- Session and waiting-leg addresses in the view can be influenced via the
+  pre-existing X-Real-IP/X-Forwarded-For header trust — the same assumption
+  the logs and `usage` already make.
+- Any loopback process can reach the console — including a local reverse
+  proxy in front of hbbr, whose clients' bytes would be read as console
+  commands (pre-existing property of the loopback console transport).
 
 ## Go-preparation and remaining gaps
 

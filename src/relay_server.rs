@@ -36,12 +36,20 @@ type WaitingPeer = (Arc<()>, SocketAddr, Box<dyn StreamTrait>);
 
 /// A paired relay session as the console `sessions` view reports it: both leg
 /// addresses and the moment the pair opened. Traffic numbers stay in USAGE,
-/// joined on the paired leg's `ip:port`.
+/// joined on the pairing leg's `ip:port` (`a` — the second leg to arrive,
+/// whose request found the parked partner in `b`).
 #[derive(Clone)]
 struct SessionInfo {
     start: std::time::Instant,
     a: SocketAddr,
     b: SocketAddr,
+}
+
+/// The USAGE map is keyed by `<ip>:<port>` in exactly this format, so every
+/// lookup builds its key the same way — a `SocketAddr`'s Display would wrap
+/// IPv6 in brackets and break the join for IPv6 and IPv4-mapped legs.
+fn usage_id(addr: &SocketAddr) -> String {
+    format!("{}:{}", addr.ip(), addr.port())
 }
 
 lazy_static::lazy_static! {
@@ -365,8 +373,9 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
             }
         }
         Some("sessions" | "s") => {
-            // Snapshot the maps one at a time: a held read guard while the next
-            // lock queues behind a relay-tick writer could otherwise deadlock.
+            // Snapshot the maps one at a time: a read guard held across the
+            // next lock acquisition would queue the console behind relay-tick
+            // writers instead of returning promptly.
             let mut sessions: Vec<(String, SessionInfo)> = SESSIONS
                 .read()
                 .await
@@ -376,7 +385,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
             sessions.sort_by(|a, b| a.0.cmp(&b.0));
             let usage = USAGE.read().await.clone();
             for (uuid, session) in sessions {
-                match usage.get(&session.a.to_string()) {
+                match usage.get(&usage_id(&session.a)) {
                     Some((_, total, _, speed)) => {
                         let _ = writeln!(
                             res,
@@ -573,7 +582,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     if let Some((_, waiting_addr, mut peer)) = peers.remove(&rf.uuid) {
                         drop(peers);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
-                        let id = format!("{}:{}", addr.ip(), addr.port());
+                        let id = usage_id(&addr);
                         USAGE.write().await.insert(id.clone(), Default::default());
                         SESSIONS.write().await.insert(
                             rf.uuid.clone(),
@@ -601,8 +610,17 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             log::info!("Relay of {} closed", addr);
                         }
                         // The session is over: it leaves the console `sessions`
-                        // view together with its usage numbers.
-                        SESSIONS.write().await.remove(&rf.uuid);
+                        // view together with its usage numbers. Only a stored
+                        // entry that still names these two legs is ours — a
+                        // reused client-chosen pair id must not have its
+                        // replacement deleted from under it.
+                        let mut sessions = SESSIONS.write().await;
+                        if sessions
+                            .get(&rf.uuid)
+                            .is_some_and(|stored| stored.a == addr && stored.b == waiting_addr)
+                        {
+                            sessions.remove(&rf.uuid);
+                        }
                         USAGE.write().await.remove(&id);
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
@@ -868,7 +886,7 @@ mod tests {
         );
         USAGE.write()
             .await
-            .insert(a.to_string(), (1_500, 80_000_000, 12_000, 9_000));
+            .insert(usage_id(&a), (1_500, 80_000_000, 12_000, 9_000));
         PEERS.lock().await.insert(
             "waiting-uuid".to_owned(),
             (
@@ -902,13 +920,13 @@ mod tests {
             out.contains(&format!("waiting-uuid: waiting from {waiting_addr}\n")),
             "waiting leg line wrong: {out}"
         );
-        assert!(
-            out.find("active-uuid") < out.find("bare-uuid") && out.find("bare-uuid") < out.find("waiting-uuid"),
-            "ordering wrong: {out}"
-        );
+        let active_at = out.find("active-uuid").expect("active session missing");
+        let bare_at = out.find("bare-uuid").expect("bare session missing");
+        let waiting_at = out.find("waiting-uuid").expect("waiting leg missing");
+        assert!(active_at < bare_at && bare_at < waiting_at, "ordering wrong: {out}");
 
         SESSIONS.write().await.remove("active-uuid");
-        USAGE.write().await.remove(&a.to_string());
+        USAGE.write().await.remove(&usage_id(&a));
         SESSIONS.write().await.remove("bare-uuid");
         PEERS.lock().await.remove("waiting-uuid");
         let after = check_cmd("sessions", Limiter::new(1.)).await;
@@ -917,6 +935,38 @@ mod tests {
                 && !after.contains("bare-uuid")
                 && !after.contains("waiting-uuid"),
             "own entries not cleaned up: {after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_command_joins_ipv6_usage_numbers() {
+        let a: SocketAddr = "[2001:db8::10]:21116".parse().unwrap();
+        let b: SocketAddr = "[2001:db8::11]:21117".parse().unwrap();
+
+        SESSIONS.write().await.insert(
+            "ipv6-uuid".to_owned(),
+            SessionInfo {
+                start: std::time::Instant::now(),
+                a,
+                b,
+            },
+        );
+        USAGE.write()
+            .await
+            .insert(usage_id(&a), (1_500, 80_000_000, 12_000, 9_000));
+
+        let out = check_cmd("sessions", Limiter::new(1.)).await;
+        assert!(
+            out.contains(&format!("ipv6-uuid: {a} <-> {b}, 0s 9.54MB 9000kb/s")),
+            "an IPv6 session must join its usage numbers: {out}"
+        );
+
+        SESSIONS.write().await.remove("ipv6-uuid");
+        USAGE.write().await.remove(&usage_id(&a));
+        let after = check_cmd("sessions", Limiter::new(1.)).await;
+        assert!(
+            !after.contains("ipv6-uuid"),
+            "own entry not cleaned up: {after}"
         );
     }
 }

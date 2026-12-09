@@ -153,11 +153,11 @@ async fn run() {
     let mut relay = start_hbbr().await;
     let port = relay.addr.port();
 
-    // A fresh relay lists no sessions, and the help lists the command.
-    assert!(
-        console_query(port, "sessions").await.trim().is_empty(),
-        "a fresh relay listed sessions"
-    );
+    // A fresh relay lists no sessions, and the help lists the command. The
+    // short form `s` proves the alias, and the help query proves the console
+    // is responsive so an empty reply cannot be a silent failure.
+    let fresh = console_query(port, "s").await;
+    assert!(fresh.trim().is_empty(), "a fresh relay listed sessions: {fresh}");
     let help = console_query(port, "h").await;
     assert!(
         help.contains("sessions(s)"),
@@ -252,8 +252,8 @@ async fn run() {
         "a paired session is still listed as waiting: {line}"
     );
     assert!(
-        !line.contains("0.00MB"),
-        "the session line carries no traffic numbers: {line}"
+        line.contains("MB") && line.contains("kb/s") && !line.contains("0.00MB"),
+        "the session line carries no real traffic numbers: {line}"
     );
 
     // Closing the legs ends the session: it leaves the view again.
@@ -265,11 +265,37 @@ async fn run() {
         }
         hbb_common::sleep(0.1).await;
     }
-    let listed = console_query(port, "sessions").await;
+    let listed = console_query(port, "s").await;
     assert!(
         listed.trim().is_empty(),
         "the session stayed listed after the legs closed: {listed}"
     );
+    // The console must still be answering so the empty view is a real answer,
+    // not a silent failure.
+    let help = console_query(port, "h").await;
+    assert!(
+        help.contains("sessions(s)"),
+        "console stopped answering after the session closed: {help}"
+    );
+
+    // A non-loopback peer cannot reach the console: its bytes take the relay
+    // pairing path and no console output ever comes back.
+    let mut outsider = TcpStream::connect(relay.addr).await.unwrap();
+    outsider.write_all(b"sessions").await.unwrap();
+    let mut leaked = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        match timeout(2_000, outsider.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => leaked.extend_from_slice(&chunk[..n]),
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "a non-loopback peer received console output: {}",
+        String::from_utf8_lossy(&leaked)
+    );
+
     assert!(
         relay.child.try_wait().unwrap().is_none(),
         "hbbr died during the sessions flow"
