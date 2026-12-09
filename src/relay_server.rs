@@ -30,11 +30,24 @@ use std::{
 };
 
 type Usage = (usize, usize, usize, usize);
-type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>);
+/// The address is kept so the console `sessions` view can list an unpaired leg
+/// before its counterpart arrives.
+type WaitingPeer = (Arc<()>, SocketAddr, Box<dyn StreamTrait>);
+
+/// A paired relay session as the console `sessions` view reports it: both leg
+/// addresses and the moment the pair opened. Traffic numbers stay in USAGE,
+/// joined on the paired leg's `ip:port`.
+#[derive(Clone)]
+struct SessionInfo {
+    start: std::time::Instant,
+    a: SocketAddr,
+    b: SocketAddr,
+}
 
 lazy_static::lazy_static! {
     static ref PEERS: Mutex<HashMap<String, WaitingPeer>> = Default::default();
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
+    static ref SESSIONS: RwLock<HashMap<String, SessionInfo>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
 }
@@ -189,7 +202,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
     match fds.next() {
         Some("h") => {
             res = format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 "blacklist-add(ba) <ip>",
                 "blacklist-remove(br) <ip>",
                 "blacklist(b) <ip>",
@@ -201,7 +214,8 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 "limit-speed(ls) [value(Mb/s)]",
                 "total-bandwidth(tb) [value(Mb/s)]",
                 "single-bandwidth(sb) [value(Mb/s)]",
-                "usage(u)"
+                "usage(u)",
+                "sessions(s)"
             )
         }
         Some("blacklist-add" | "ba") => {
@@ -348,6 +362,54 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                     total / elapsed,
                     speed
                 );
+            }
+        }
+        Some("sessions" | "s") => {
+            // Snapshot the maps one at a time: a held read guard while the next
+            // lock queues behind a relay-tick writer could otherwise deadlock.
+            let mut sessions: Vec<(String, SessionInfo)> = SESSIONS
+                .read()
+                .await
+                .iter()
+                .map(|(uuid, session)| (uuid.clone(), session.clone()))
+                .collect();
+            sessions.sort_by(|a, b| a.0.cmp(&b.0));
+            let usage = USAGE.read().await.clone();
+            for (uuid, session) in sessions {
+                match usage.get(&session.a.to_string()) {
+                    Some((_, total, _, speed)) => {
+                        let _ = writeln!(
+                            res,
+                            "{}: {} <-> {}, {}s {:.2}MB {}kb/s",
+                            uuid,
+                            session.a,
+                            session.b,
+                            session.start.elapsed().as_secs(),
+                            *total as f64 / 1024. / 1024. / 8.,
+                            speed
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            res,
+                            "{}: {} <-> {}, {}s",
+                            uuid,
+                            session.a,
+                            session.b,
+                            session.start.elapsed().as_secs()
+                        );
+                    }
+                }
+            }
+            let mut waiting: Vec<(String, SocketAddr)> = PEERS
+                .lock()
+                .await
+                .iter()
+                .map(|(uuid, (_, addr, _))| (uuid.clone(), *addr))
+                .collect();
+            waiting.sort_by(|a, b| a.0.cmp(&b.0));
+            for (uuid, addr) in waiting {
+                let _ = writeln!(res, "{}: waiting from {}", uuid, addr);
             }
         }
         _ => {}
@@ -508,11 +570,19 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                 }
                 if !rf.uuid.is_empty() {
                     let mut peers = PEERS.lock().await;
-                    if let Some((_, mut peer)) = peers.remove(&rf.uuid) {
+                    if let Some((_, waiting_addr, mut peer)) = peers.remove(&rf.uuid) {
                         drop(peers);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
+                        SESSIONS.write().await.insert(
+                            rf.uuid.clone(),
+                            SessionInfo {
+                                start: std::time::Instant::now(),
+                                a: addr,
+                                b: waiting_addr,
+                            },
+                        );
                         if !stream.is_ws() && !peer.is_ws() {
                             peer.set_raw();
                             stream.set_raw();
@@ -530,11 +600,14 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         } else {
                             log::info!("Relay of {} closed", addr);
                         }
+                        // The session is over: it leaves the console `sessions`
+                        // view together with its usage numbers.
+                        SESSIONS.write().await.remove(&rf.uuid);
                         USAGE.write().await.remove(&id);
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
                         let generation = Arc::new(());
-                        peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream)));
+                        peers.insert(rf.uuid.clone(), (generation.clone(), addr, Box::new(stream)));
                         drop(peers);
                         sleep(30.).await;
                         expire_waiter(&mut *PEERS.lock().await, &rf.uuid, &generation);
@@ -547,7 +620,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
 
 /// Removes a waiting connection only if it still owns the requested pair ID.
 fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation: &Arc<()>) {
-    if peers.get(id).map(|(current, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
+    if peers.get(id).map(|(current, _, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
         peers.remove(id);
     }
 }
@@ -773,6 +846,79 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn help_lists_the_sessions_command() {
+        assert!(check_cmd("h", Limiter::new(1.)).await.contains("sessions(s)"));
+    }
+
+    #[tokio::test]
+    async fn sessions_command_lists_active_and_waiting_legs() {
+        let a: SocketAddr = "192.0.2.10:21116".parse().unwrap();
+        let b: SocketAddr = "192.0.2.11:21117".parse().unwrap();
+        let waiting_addr: SocketAddr = "192.0.2.12:21118".parse().unwrap();
+
+        SESSIONS.write().await.insert(
+            "active-uuid".to_owned(),
+            SessionInfo {
+                start: std::time::Instant::now(),
+                a,
+                b,
+            },
+        );
+        USAGE.write()
+            .await
+            .insert(a.to_string(), (1_500, 80_000_000, 12_000, 9_000));
+        PEERS.lock().await.insert(
+            "waiting-uuid".to_owned(),
+            (
+                Arc::new(()),
+                waiting_addr,
+                Box::new(TestStream {
+                    data: None,
+                    blocked: false,
+                }) as Box<dyn StreamTrait>,
+            ),
+        );
+        SESSIONS.write().await.insert(
+            "bare-uuid".to_owned(),
+            SessionInfo {
+                start: std::time::Instant::now(),
+                a: "192.0.2.13:1".parse().unwrap(),
+                b: "192.0.2.14:1".parse().unwrap(),
+            },
+        );
+
+        let out = check_cmd("sessions", Limiter::new(1.)).await;
+        assert!(
+            out.contains(&format!("active-uuid: {a} <-> {b}, 0s 9.54MB 9000kb/s")),
+            "active session line wrong: {out}"
+        );
+        assert!(
+            out.contains(&format!("bare-uuid: 192.0.2.13:1 <-> 192.0.2.14:1, 0s\n")),
+            "session without usage numbers must print without traffic: {out}"
+        );
+        assert!(
+            out.contains(&format!("waiting-uuid: waiting from {waiting_addr}\n")),
+            "waiting leg line wrong: {out}"
+        );
+        assert!(
+            out.find("active-uuid") < out.find("bare-uuid") && out.find("bare-uuid") < out.find("waiting-uuid"),
+            "ordering wrong: {out}"
+        );
+
+        SESSIONS.write().await.remove("active-uuid");
+        USAGE.write().await.remove(&a.to_string());
+        SESSIONS.write().await.remove("bare-uuid");
+        PEERS.lock().await.remove("waiting-uuid");
+        let after = check_cmd("sessions", Limiter::new(1.)).await;
+        assert!(
+            !after.contains("active-uuid")
+                && !after.contains("bare-uuid")
+                && !after.contains("waiting-uuid"),
+            "own entries not cleaned up: {after}"
+        );
+    }
 }
 
 /// Returns the configured relay key or resolves a signing key to its public value.
@@ -997,7 +1143,14 @@ mod waiter_tests {
         let old = Arc::new(());
         let current = Arc::new(());
         let mut peers: HashMap<String, WaitingPeer> = HashMap::new();
-        peers.insert("pair".to_owned(), (current.clone(), Box::new(TestStream)));
+        peers.insert(
+            "pair".to_owned(),
+            (
+                current.clone(),
+                "192.0.2.1:21117".parse().unwrap(),
+                Box::new(TestStream),
+            ),
+        );
         expire_waiter(&mut peers, "pair", &old);
         assert!(peers.contains_key("pair"));
         expire_waiter(&mut peers, "pair", &current);

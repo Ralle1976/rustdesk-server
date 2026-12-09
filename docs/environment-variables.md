@@ -120,6 +120,13 @@ printf 'h' | nc 127.0.0.1 21117
 `relay-servers <hosts>` for that. Any other argument is rejected and the flag
 keeps its value.
 
+`hbbr` also answers `sessions` (short `s`) with the live relay view: one line
+per active session with its pair id, both leg addresses, the duration,
+transferred volume and current speed, followed by unpaired legs that are still
+waiting for their partner (`<uuid>: waiting from <address>`). `usage` only
+reports sessions once they have finished, so `sessions` is the command for
+"what is relaying right now".
+
 Use the corresponding configured ports if you changed `PORT`.
 
 ---

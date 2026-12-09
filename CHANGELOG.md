@@ -56,6 +56,11 @@ documented here, newest first.
   hole instead of the local-address shortcut.
 - Liveness and readiness probes for `hbbs` (port 21116) and `hbbr`
   (port 21117) in the Kubernetes example deployment.
+- hbbr: a `sessions` (`s`) command on the loopback console that lists the
+  live relay view — active sessions with pair id, both leg addresses,
+  duration, transferred volume and current speed, plus unpaired legs still
+  waiting for their partner. `usage` only reports sessions once they have
+  finished, so there was no way to see what is relaying right now.
 
 ### Changed
 
