@@ -61,6 +61,11 @@ documented here, newest first.
   duration, transferred volume and current speed, plus unpaired legs still
   waiting for their partner. `usage` only reports sessions once they have
   finished, so there was no way to see what is relaying right now.
+- hbbr: a `kill` (`k`) command on the loopback console that closes the relay
+  session with the given pair id without restarting the relay. A paired
+  session is signalled and torn down on both legs; a leg that is still waiting
+  is dropped. The command answers `true`/`false`, so an unknown pair id is
+  reported instead of silently ignored.
 
 ### Changed
 

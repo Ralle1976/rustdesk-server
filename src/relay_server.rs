@@ -14,7 +14,7 @@ use hbb_common::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::{Mutex, RwLock},
+        sync::{watch, Mutex, RwLock},
         time::{interval, Duration},
     },
     ResultType,
@@ -38,11 +38,16 @@ type WaitingPeer = (Arc<()>, SocketAddr, Box<dyn StreamTrait>);
 /// addresses and the moment the pair opened. Traffic numbers stay in USAGE,
 /// joined on the pairing leg's `ip:port` (`a` — the second leg to arrive,
 /// whose request found the parked partner in `b`).
+///
+/// `cancel` lets the loopback console close the session without a restart. A
+/// sender clone stays in `make_pair_`, so `changed()` never reports a closed
+/// channel even when a reused pair id replaces the map entry.
 #[derive(Clone)]
 struct SessionInfo {
     start: std::time::Instant,
     a: SocketAddr,
     b: SocketAddr,
+    cancel: watch::Sender<bool>,
 }
 
 /// The USAGE map is keyed by `<ip>:<port>` in exactly this format, so every
@@ -210,7 +215,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
     match fds.next() {
         Some("h") => {
             res = format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 "blacklist-add(ba) <ip>",
                 "blacklist-remove(br) <ip>",
                 "blacklist(b) <ip>",
@@ -223,7 +228,8 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 "total-bandwidth(tb) [value(Mb/s)]",
                 "single-bandwidth(sb) [value(Mb/s)]",
                 "usage(u)",
-                "sessions(s)"
+                "sessions(s)",
+                "kill(k) <uuid>"
             )
         }
         Some("blacklist-add" | "ba") => {
@@ -421,6 +427,11 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 let _ = writeln!(res, "{}: waiting from {}", uuid, addr);
             }
         }
+        Some("kill" | "k") => {
+            if let Some(uuid) = fds.next() {
+                res = kill_session(uuid).await;
+            }
+        }
         _ => {}
     }
     res
@@ -583,6 +594,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         drop(peers);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = usage_id(&addr);
+                        let (cancel, mut cancel_rx) = watch::channel(false);
                         USAGE.write().await.insert(id.clone(), Default::default());
                         SESSIONS.write().await.insert(
                             rf.uuid.clone(),
@@ -590,6 +602,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                                 start: std::time::Instant::now(),
                                 a: addr,
                                 b: waiting_addr,
+                                cancel: cancel.clone(),
                             },
                         );
                         if !stream.is_ws() && !peer.is_ws() {
@@ -603,7 +616,15 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             peer.set_max_packet_length(MAX_RELAY_SESSION_LEN);
                             stream.set_max_packet_length(MAX_RELAY_SESSION_LEN);
                         }
-                        if let Err(err) = relay(addr, &mut stream, &mut peer, limiter, id.clone()).await
+                        if let Err(err) = relay(
+                            addr,
+                            &mut stream,
+                            &mut peer,
+                            limiter,
+                            id.clone(),
+                            &mut cancel_rx,
+                        )
+                        .await
                         {
                             log::info!("Relay of {} closed: {}", addr, err);
                         } else {
@@ -636,6 +657,25 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
     }
 }
 
+/// Closes the session (or waiting leg) with this pair id from the loopback
+/// console. An active session is signalled so its relay loop breaks and runs
+/// the usual ownership-checked teardown; a waiting leg is dropped, which closes
+/// its socket and lets its 30s expiry find nothing left to remove.
+async fn kill_session(uuid: &str) -> String {
+    let active = SESSIONS
+        .read()
+        .await
+        .get(uuid)
+        .map(|session| session.cancel.send(true).is_ok());
+    if active == Some(true) {
+        return "true\n".to_owned();
+    }
+    if active.is_none() && PEERS.lock().await.remove(uuid).is_some() {
+        return "true\n".to_owned();
+    }
+    "false\n".to_owned()
+}
+
 /// Removes a waiting connection only if it still owns the requested pair ID.
 fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation: &Arc<()>) {
     if peers.get(id).map(|(current, _, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
@@ -650,6 +690,7 @@ async fn relay(
     peer: &mut Box<dyn StreamTrait>,
     total_limiter: Limiter,
     id: String,
+    cancel: &mut watch::Receiver<bool>,
 ) -> ResultType<()> {
     let ip = addr.ip().to_string();
     // The dual-stack listener reports an IPv4 client as ::ffff:a.b.c.d; lists may hold either form.
@@ -712,6 +753,11 @@ async fn relay(
             _ = timer.tick() => {
                 if last_recv_time.elapsed().as_secs() > 30 {
                     bail!("Timeout");
+                }
+            },
+            _ = cancel.changed() => {
+                if *cancel.borrow() {
+                    bail!("Killed from console");
                 }
             }
         }
@@ -790,9 +836,11 @@ mod tests {
             data: if from_peer { Some(BytesMut::from(&b"x"[..])) } else { None },
             blocked: !from_peer,
         });
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
         let result = timeout(35_000, relay(
             "127.0.0.1:1".parse().unwrap(), &mut stream, &mut peer,
             Limiter::new(1_000_000.), "blocked-send-test".to_owned(),
+            &mut cancel_rx,
         )).await.expect("a blocked relay write must finish within its deadline");
         let error = result.expect_err("the blocked write must fail");
         assert!(error.downcast_ref::<tokio::time::error::Elapsed>().is_some());
@@ -822,6 +870,7 @@ mod tests {
                 data: None,
                 blocked: false,
             });
+            let (_cancel_tx, mut cancel_rx) = watch::channel(false);
             let result = timeout(
                 if cut_off { 10_000 } else { 4_000 },
                 relay(
@@ -830,6 +879,7 @@ mod tests {
                     &mut peer,
                     Limiter::new(1_000_000.),
                     "blocklist-test".to_owned(),
+                    &mut cancel_rx,
                 ),
             )
             .await;
@@ -882,6 +932,7 @@ mod tests {
                 start: std::time::Instant::now(),
                 a,
                 b,
+                cancel: watch::channel(false).0,
             },
         );
         USAGE.write()
@@ -904,6 +955,7 @@ mod tests {
                 start: std::time::Instant::now(),
                 a: "192.0.2.13:1".parse().unwrap(),
                 b: "192.0.2.14:1".parse().unwrap(),
+                cancel: watch::channel(false).0,
             },
         );
 
@@ -913,7 +965,7 @@ mod tests {
             "active session line wrong: {out}"
         );
         assert!(
-            out.contains(&format!("bare-uuid: 192.0.2.13:1 <-> 192.0.2.14:1, 0s\n")),
+            out.contains("bare-uuid: 192.0.2.13:1 <-> 192.0.2.14:1, 0s\n"),
             "session without usage numbers must print without traffic: {out}"
         );
         assert!(
@@ -949,6 +1001,7 @@ mod tests {
                 start: std::time::Instant::now(),
                 a,
                 b,
+                cancel: watch::channel(false).0,
             },
         );
         USAGE.write()
@@ -967,6 +1020,63 @@ mod tests {
         assert!(
             !after.contains("ipv6-uuid"),
             "own entry not cleaned up: {after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn help_lists_the_kill_command() {
+        assert!(check_cmd("h", Limiter::new(1.))
+            .await
+            .contains("kill(k) <uuid>"));
+    }
+
+    #[tokio::test]
+    async fn kill_command_closes_active_session_and_waiting_leg() {
+        let a: SocketAddr = "192.0.2.21:21116".parse().unwrap();
+        let b: SocketAddr = "192.0.2.22:21117".parse().unwrap();
+        let (cancel, cancel_rx) = watch::channel(false);
+        SESSIONS.write().await.insert(
+            "kill-active".to_owned(),
+            SessionInfo {
+                start: std::time::Instant::now(),
+                a,
+                b,
+                cancel,
+            },
+        );
+
+        assert_eq!(
+            check_cmd("kill kill-active", Limiter::new(1.)).await,
+            "true\n"
+        );
+        assert!(
+            cancel_rx.has_changed().unwrap_or(false),
+            "the relay loop was not signalled"
+        );
+        // The relay loop removes its entry after the signal; the test clears the
+        // one it injected itself.
+        SESSIONS.write().await.remove("kill-active");
+
+        PEERS.lock().await.insert(
+            "kill-waiting".to_owned(),
+            (
+                Arc::new(()),
+                "192.0.2.23:21118".parse().unwrap(),
+                Box::new(TestStream {
+                    data: None,
+                    blocked: false,
+                }) as Box<dyn StreamTrait>,
+            ),
+        );
+        assert_eq!(check_cmd("k kill-waiting", Limiter::new(1.)).await, "true\n");
+        assert!(
+            PEERS.lock().await.get("kill-waiting").is_none(),
+            "waiting leg survived the kill"
+        );
+
+        assert_eq!(
+            check_cmd("kill kill-unknown", Limiter::new(1.)).await,
+            "false\n"
         );
     }
 }

@@ -127,6 +127,11 @@ waiting for their partner (`<uuid>: waiting from <address>`). `usage` only
 reports sessions once they have finished, so `sessions` is the command for
 "what is relaying right now".
 
+`kill <uuid>` (short `k`) closes that session without restarting the relay: a
+paired session is torn down on both legs, a leg that is still waiting is
+dropped. It answers `true` when the pair id was found and `false` otherwise,
+so an unknown id is not mistaken for a successful action.
+
 Use the corresponding configured ports if you changed `PORT`.
 
 ---

@@ -135,3 +135,84 @@ spawns a fresh `hbbr` binary and is unaffected.
 4. **Refactor debt:** `relay_server.rs` (and `rendezvous_server.rs` from
    Wave 3) remain single upstream-sized modules; splitting them stays a
    dedicated refactor wave so upstream cherry-picks stay clean.
+
+## Wave 4 stage 5: session kill, zero-leak gate and PR readiness
+
+Stage 5 closed the control gap the `sessions` view exposed: an operator could
+see an abusive or stuck relay session but had no way to end it without
+restarting `hbbr` or blacklisting the whole client IP. The upstream console
+(`tb, sb, ls, dt, t, usage`) still has no per-session control; managed relay
+offerings sell exactly that. The new `kill` (`k`) command closes the session
+with a given pair id and answers `true`/`false`, so an unknown id is reported
+instead of silently ignored.
+
+- An active session is signalled through a `watch` channel carried into the
+  relay `select!` loop, so an idle session stops immediately instead of at its
+  next traffic or 3s timer tick. A waiting leg is removed from `PEERS`, which
+  drops and closes its socket.
+- The signal never deletes the registry entry itself; the existing
+  ownership-checked teardown removes it, so a reused pair id cannot lose its
+  replacement line. A sender clone stays in `make_pair_` for the session's
+  lifetime, which keeps the receiver's `changed()` pending even when the map
+  entry is replaced.
+- The command lives in the same loopback-only console arm as `sessions`; no
+  new network surface is opened.
+
+Landed: `src/relay_server.rs` (help text, `kill_session`, cancellation in
+`relay()`), `tests/relay_session_kill.rs` (real-binary flow: waiting leg
+closed and gone from the view, paired session torn down on both legs, unknown
+id answered `false`, console still responsive afterwards), 2 unit tests
+(help lists the command; active/waiting/unknown handling), `CHANGELOG.md` and
+`docs/environment-variables.md`.
+
+Verification: `cargo test --locked --all-features` — **50 passed, 0 failed**
+(39 unit + 11 integration). `cargo clippy --locked --all-features
+--all-targets` exits 0; the only findings are pre-existing upstream warnings
+outside the changed hunks. Zero-leak gate over the stage diff: no secrets, no
+absolute local paths, no private IPs or hostnames, no AI artifacts; tests use
+RFC 5737/3849 documentation addresses and resolve a non-loopback source at
+runtime.
+
+PR readiness: branch `fleet/job-mxgqk2ky-fff7ba` is the merge candidate toward
+`master`. Nothing was merged, tagged, deployed or published; release tag
+`1.1.17` and the upstream PR updates (#758/#764/#765) stay `waiting_go`.
+
+Independent cross-family audit (subq-savant-1.4, different model family from
+the builder) reviewed the kill path. Verdicts: no lost wakeup for a live
+session (the value-carrying `watch` channel survives a send before the relay
+loop polls it); no deadlock or lock-order cycle (`SESSIONS` guard ends before
+`PEERS`, `PEERS` is dropped before `SESSIONS`/`USAGE` writes); the integration
+test proves real socket closure and not just registry removal. Accepted
+residual risks:
+
+- **Reused pair id:** `SESSIONS` is keyed by uuid, so a client-chosen id reused
+  by a second session overwrites the first entry. The older relay keeps
+  running but is no longer reachable through `kill` or visible in `sessions` —
+  the same cosmetic limitation accepted in the Stage-4 audit.
+- **Blocked writes:** `kill` takes effect at the relay `select!` boundary. A
+  leg stuck in a `send_raw` (or a throttled limiter) can take up to its 30s
+  write timeout to close; an unblocked session stops immediately.
+- **Pairing window:** a kill that lands between “waiting leg removed” and
+  “`SESSIONS` entry inserted” answers `false` and the pair completes. The
+  window is microseconds; the operator retries.
+- **Waiting-leg target:** `kill` removes the currently registered leg for that
+  id (no generation check, unlike the 30s expiry timer), because the operator
+  acts on the current view. A replacement leg with a recycled id is therefore
+  the one the command closes.
+
+## Post-wave discovery gaps (customer & competition view, for Wave 5)
+
+1. **No per-key or per-session quota.** `TOTAL_BANDWIDTH` is a process-wide
+   cap and pair count is unbounded, so one client can exhaust the relay for
+   everyone. Managed relays bill and throttle per key; a max-concurrent-pairs
+   guard and per-key accounting are missing core functions.
+2. **No metrics endpoint.** Operators must poll the loopback console; there is
+   no Prometheus/OpenMetrics surface for session count, throughput or denials,
+   which hosted competitors expose by default.
+3. **No session history.** `usage` numbers vanish when a session ends, so
+   abuse forensics and capacity planning have no audit trail beyond logs.
+4. **No drain mode.** `kill` covers one pair id; a maintenance drain (stop
+   accepting new pairs, list who is still active, close them deliberately)
+   is still manual.
+5. **Refactor debt:** split `relay_server.rs` / `rendezvous_server.rs` after
+   the upstream PRs land, so cherry-picks stay clean.
