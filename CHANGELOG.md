@@ -24,7 +24,9 @@ documented here, newest first.
 - hbbr: reject a `PORT` outside `3..=65533` instead of overflowing on the derived
   websocket port `PORT+2`, which panicked in a debug build and wrapped to a
   privileged port in a release build. The accepted range now matches `hbbs`,
-  which also refuses low ports that leave nothing sane to bind.
+  which also refuses low ports that leave nothing sane to bind. An invalid or
+  overflowing `PORT` environment value falls back to the default relay port
+  instead of panicking on `PORT + 1`.
 - hbbs: answer `RegisterPk` with an explicit response instead of dropping
   invalid requests silently, so clients see a definite rejection.
 - hbbs: persist a peer registration before publishing the cached peer. A

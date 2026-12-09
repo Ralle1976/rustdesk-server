@@ -33,7 +33,11 @@ fn main() -> ResultType<()> {
     if let Some(v) = common::get_arg_opt("PORT") {
         let v: i32 = v.parse().unwrap_or_default();
         if v > 0 {
-            port = v + 1;
+            // The relay sits next to the hbbs port; a value that cannot hold
+            // PORT+1 is ignored like any other invalid value.
+            if let Some(p) = v.checked_add(1) {
+                port = p;
+            }
         }
     }
     let bind = matches
