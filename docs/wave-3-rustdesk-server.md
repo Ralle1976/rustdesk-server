@@ -131,3 +131,28 @@ Final verification after the fixes: `cargo build --locked` and
 `cargo test --locked --all-features` pass with **43 passed, 0 failed**; clippy
 reports no errors or unused warnings. No secrets, absolute local paths, private
 IPs, or AI artifacts in the diff.
+
+## Wave 3 stage 3: PR readiness (independent re-verification)
+
+The consolidation stage re-verified the merge candidate on top of the previous
+two stages (`plan_and_implement` and `verify_and_visual_proof`, both contained
+in the branch chain; `master` fully integrated) instead of trusting the earlier
+reports:
+
+- `cargo build --locked`: exit 0.
+- `cargo test --locked --all-features`: **43 passed, 0 failed** (hbbs library
+  18, hbbr library 16, integration 9, doc tests 0) — matches the numbers above.
+- `cargo clippy --all-features --all-targets`: exit 0. Every warning points at
+  pre-existing upstream code (`libs/hbb_common`, older parts of
+  `src/rendezvous_server.rs`, `tests/protobuf_recursion.rs`); none falls inside
+  the changed hunks, and per editing hygiene those are left untouched.
+- Zero-leak gate over the full `master...` diff re-run: no secrets, no absolute
+  local paths, no private IPs or hostnames, no AI artifacts in the diff or the
+  commit messages. Tests bind loopback only and use RFC 5737 / RFC 3849
+  documentation addresses; the port helper deliberately scans fixed non-ephemeral
+  bands.
+- Release state unchanged: latest tag `1.1.16`, `Cargo.toml` at `1.1.17`,
+  everything new under the `Unreleased` changelog section.
+
+Merge candidate: branch `fleet/job-mxglsvi3-f58562` → `master`, opened as PR.
+Nothing was merged, tagged, deployed or published by this stage.
