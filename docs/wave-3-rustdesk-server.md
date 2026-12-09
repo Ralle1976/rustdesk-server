@@ -154,5 +154,6 @@ reports:
 - Release state unchanged: latest tag `1.1.16`, `Cargo.toml` at `1.1.17`,
   everything new under the `Unreleased` changelog section.
 
-Merge candidate: branch `fleet/job-mxglsvi3-f58562` → `master`, opened as PR.
+Merge candidate: branch `fleet/job-mxglsvi3-f58562` → `master`, opened as
+PR #1 (https://github.com/Ralle1976/rustdesk-server/pull/1).
 Nothing was merged, tagged, deployed or published by this stage.
