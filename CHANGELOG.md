@@ -13,6 +13,12 @@ documented here, newest first.
 
 ### Fixed
 
+- hbbs: `ALWAYS_USE_RELAY` is no longer defeated by the same-intranet shortcut.
+  Peers behind the same public IP or on the same LAN were answered with
+  `FetchLocalAddr` and connected directly, so a forced-relay deployment never
+  saw a relay session. Such peers now take the normal punch-hole path with the
+  forced-relay NAT type, and the runtime `always-use-relay` toggle applies
+  without a restart (upstream issue #677).
 - hbbs: the `always-use-relay` runtime console command no longer replaces the
   configured relay list with its own toggle argument. Every client was pointed
   at a relay literally named `Y` after the documented
@@ -45,8 +51,9 @@ documented here, newest first.
 - Integration tests that run the real `hbbs` and `hbbr` binaries: explicit
   `RegisterPk` responses including storage-failure retry semantics, relay
   frame survival under malformed input, the session bound on paired relay
-  legs, and the `always-use-relay` console command leaving the relay list
-  untouched.
+  legs, the `always-use-relay` console command leaving the relay list
+  untouched, and forced relay routing same-public-IP peers through a punch
+  hole instead of the local-address shortcut.
 - Liveness and readiness probes for `hbbs` (port 21116) and `hbbr`
   (port 21117) in the Kubernetes example deployment.
 

@@ -128,6 +128,25 @@ fn set_always_use_relay(arg: &str) -> Option<bool> {
     Some(state)
 }
 
+/// Decides whether the punch-hole request may take the same-intranet shortcut,
+/// which answers with `FetchLocalAddr` so the peers exchange local addresses
+/// and connect directly.
+///
+/// `force_relay` must disable the shortcut: otherwise `ALWAYS_USE_RELAY` is
+/// silently defeated whenever the peers share a public IP or live on the same
+/// LAN, because such peers never reach the relay path
+/// (https://github.com/rustdesk/rustdesk-server/issues/677). WebSocket
+/// requests never take the shortcut, because they have no UDP punch hole.
+fn is_same_intranet(
+    ws: bool,
+    force_relay: bool,
+    both_lan: bool,
+    peer_addr: &SocketAddr,
+    addr: &SocketAddr,
+) -> bool {
+    !force_relay && !ws && (both_lan || peer_addr.ip() == addr.ip())
+}
+
 // Store punch hole requests
 use once_cell::sync::Lazy;
 use tokio::sync::Mutex as TokioMutex; // differentiate if needed
@@ -852,21 +871,21 @@ impl RendezvousServer {
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
-            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
+            let force_relay = ALWAYS_USE_RELAY.load(Ordering::SeqCst);
+            if force_relay || (peer_is_lan ^ is_lan) {
                 if peer_is_lan {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
                 }
                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
-            let same_intranet: bool = !ws
-                && (peer_is_lan && is_lan || {
-                    match (peer_addr, addr) {
-                        (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
-                        (SocketAddr::V6(a), SocketAddr::V6(b)) => a.ip() == b.ip(),
-                        _ => false,
-                    }
-                });
+            let same_intranet: bool = is_same_intranet(
+                ws,
+                force_relay,
+                peer_is_lan && is_lan,
+                &peer_addr,
+                &addr,
+            );
             let socket_addr = AddrMangle::encode(addr).into();
             if same_intranet {
                 log::debug!(
@@ -1537,6 +1556,37 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_use_relay_disables_same_intranet_local_addr() {
+        let a: SocketAddr = "203.0.113.7:1111".parse().unwrap();
+        let b: SocketAddr = "203.0.113.7:2222".parse().unwrap();
+        let other: SocketAddr = "198.51.100.1:1".parse().unwrap();
+
+        // Peers behind the same public address, or on the same LAN, normally
+        // take the shortcut so they connect directly.
+        assert!(is_same_intranet(false, false, false, &a, &b));
+        assert!(is_same_intranet(false, false, true, &a, &other));
+
+        // Forced relay must disable the shortcut, or ALWAYS_USE_RELAY is
+        // defeated for exactly these peers.
+        assert!(!is_same_intranet(false, true, false, &a, &b));
+        assert!(!is_same_intranet(false, true, true, &a, &other));
+
+        // Unrelated peers keep the normal punch-hole path.
+        assert!(!is_same_intranet(false, false, false, &a, &other));
+
+        // Websocket requests have no UDP punch hole.
+        assert!(!is_same_intranet(true, false, true, &a, &b));
+
+        let v6_a: SocketAddr = "[2001:db8::1]:1111".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::1]:2222".parse().unwrap();
+        let v6_other: SocketAddr = "[2001:db8::2]:2222".parse().unwrap();
+        assert!(is_same_intranet(false, false, false, &v6_a, &v6_b));
+        assert!(!is_same_intranet(false, true, false, &v6_a, &v6_b));
+        assert!(!is_same_intranet(false, false, false, &v6_a, &v6_other));
+        assert!(!is_same_intranet(false, false, false, &a, &v6_a));
+    }
 
     #[test]
     fn max_message_kb_falls_back_to_default_and_is_capped() {

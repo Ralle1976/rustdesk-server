@@ -1,0 +1,96 @@
+# Wave 3 handover — rustdesk-server
+
+Status after the Wave 3 product pass (reverse-grill/EGM review → implementation →
+verification). Target branch is `master`. Nothing was deployed, published or
+tagged; the release gate stays closed until the owner decides.
+
+## Feature / fix: forced relay must also cover same-intranet peers
+
+Upstream issue #677: with `ALWAYS_USE_RELAY=Y`, clients behind the same public
+IP (or on the same LAN) still connect directly. `hbbs` marked the punch-hole
+request as `SYMMETRIC` to force a relay, but then evaluated the same-intranet
+shortcut without looking at the flag and answered `FetchLocalAddr`. The peers
+exchanged local addresses, connected over the LAN, and `hbbr` never saw a
+session — so the operator's forced-relay policy was silently bypassed. The same
+applies to the runtime `always-use-relay Y` console command.
+
+The fix is the same behaviour as upstream PR #749: `is_same_intranet` is now a
+pure helper that returns false when relaying is forced, so those peers take the
+normal `PunchHole` path with the forced-relay NAT type. Behaviour without the
+flag and for WebSocket requests is unchanged.
+
+| `force_relay` | Wire path | Same public IP / both LAN | Different peers | WebSocket |
+|---|---|---|---|---|
+| off | — | `FetchLocalAddr` | `PunchHole` | `PunchHole` |
+| on | — | `PunchHole`, `nat_type=SYMMETRIC` | `PunchHole`, `nat_type=SYMMETRIC` | `PunchHole` |
+
+## Internal EGM review (no user questions)
+
+- **Product/benchmark:** `ALWAYS_USE_RELAY` is an operations/security switch in
+  the reference product; a direct path defeats its purpose. The 15-minute test
+  is: enable the flag, connect two clients behind one NAT, expect traffic on
+  `hbbr` — before the fix there is none, after the fix the request is forced
+  onto the punch-hole/relay path.
+- **Architecture:** one pure decision function with the existing call site; no
+  redesign of the punch-hole state machine. The flag is read per request, so
+  the console toggle applies to running servers without a restart.
+- **Handling/UX:** no UI. Both handling paths (startup environment value and
+  runtime console) are covered by the integration test; the console reply text
+  is unchanged.
+- **Security/zero-leak:** the fix closes a policy bypass for same-NAT peers. No
+  new user data is logged. Tests use loopback and documentation address ranges
+  only (RFC 5737 / RFC 3849).
+- **QA:** unit matrix plus a real-binary integration test. Negative proof: with
+  the `force_relay` guard temporarily removed, the integration test fails at
+  `ALWAYS_USE_RELAY did not disable the same-intranet local-address shortcut`;
+  with the guard restored it passes.
+- **Deliberate debt:** `src/rendezvous_server.rs` stays a single 1730-line
+  upstream module. Splitting it now would bury a one-function fix in a large
+  refactor and break cherry-picking against upstream PR #749. Tracked as a
+  separate refactor wave.
+
+## What landed
+
+- `src/rendezvous_server.rs`: `is_same_intranet` helper honours `force_relay`;
+  unit test covers same public IP (IPv4 and IPv6), same LAN, unrelated peers,
+  WebSocket requests, and the forced-relay case for each.
+- `tests/always_use_relay_punch_hole.rs`: starts the real `hbbs` with
+  `ALWAYS_USE_RELAY=Y`, registers a peer over UDP, sends the supported TCP
+  punch-hole request from the same loopback IP and inspects the message hbbs
+  forwards to the peer. It then toggles `always-use-relay N` and `Y` over the
+  loopback console and asserts that the routing flips immediately.
+- `CHANGELOG.md`, `docs/environment-variables.md`: the forced-relay semantics
+  now state that same-public-IP/same-LAN peers are included.
+
+## Verification evidence
+
+- `cargo build --locked`: success.
+- `cargo test --locked`: **43 passed, 0 failed** — hbbs library 18, hbbr
+  library 16, integration 9 (`always_use_relay_punch_hole`, console, protobuf
+  recursion, RegisterPk response, relay frame survival, port bounds ×3, relay
+  session bound), doc tests 0. The one-off `register_pk_response` flake from
+  Wave 2 did not reproduce.
+- Zero-leak review of the full diff: no secrets, no absolute local paths, no
+  private IP addresses or hostnames, no AI artifacts. The new tests use
+  loopback and RFC 5737 / RFC 3849 documentation addresses only.
+
+## Go-preparation and remaining gaps
+
+1. **Release tag (owner GO required).** Latest tag is `1.1.16`; `Cargo.toml`
+   already says `1.1.17` and the `Unreleased` changelog section covers this
+   branch. Recommendation: cut `1.1.17` from `master` after merging this
+   branch. No tag was created and nothing was published.
+2. **Upstream PRs #758 / #764 / #765** are open and mergeable-clean. The test
+   findings from their reviews are already addressed on the fork (non-loopback
+   relay connections, source-address lookup before spawn, both-endpoint
+   readiness, forced insert failure, UDP port availability); the PR branches
+   themselves still point at the older commits. Pushing those updates is an
+   outward-facing action and needs an owner decision.
+3. **Upstream PR #749** implements the same #677 fix. The fork's helper takes
+   the combined `both_lan` flag, which is semantically identical; keep the
+   fork-local implementation until #749 is merged upstream.
+4. **Flake watch.** `register_pk_response` passed in the full-suite run; keep
+   watching the UDP readiness probe timing if it recurs.
+5. **Optional consolidation.** Port parsing of `hbbs` and `hbbr` still lives in
+   two `main()` functions with different environment semantics; a shared parse
+   helper remains a candidate for a dedicated refactor wave.
