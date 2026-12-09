@@ -25,10 +25,12 @@ impl Drop for Server {
 }
 
 /// The console ports and the relay list are inherited environment settings, so
-/// a value from the caller's shell must not leak into the spawned server.
+/// a value from the caller's shell must not leak into the spawned server; a
+/// stray TEST_HBBS would likewise point the start-up self-check at a foreign
+/// target.
 fn isolated_command(program: &str) -> Command {
     let mut command = Command::new(program);
-    for name in ["DB_URL", "RELAY_SERVERS", "ALWAYS_USE_RELAY"] {
+    for name in ["DB_URL", "RELAY_SERVERS", "ALWAYS_USE_RELAY", "TEST_HBBS"] {
         for (key, _) in std::env::vars_os() {
             if key
                 .to_str()
@@ -59,10 +61,12 @@ fn console(port: u16, command: &str) -> String {
 fn start_hbbs() -> Server {
     // A port can be taken between the reservation and the child binding it, so
     // a child that dies during startup is retried with a fresh neighborhood.
+    let mut last_log = String::new();
     for _ in 0..3 {
         let port = common::reserve_ports();
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("db_v2.sqlite3");
+        let log_path = dir.path().join("hbbs.log");
         let child = isolated_command(env!("CARGO_BIN_EXE_hbbs"))
             .arg("-p")
             .arg(port.to_string())
@@ -70,6 +74,15 @@ fn start_hbbs() -> Server {
             .arg(RELAY)
             .env("DB_URL", &db_path)
             .current_dir(dir.path())
+            .stdout(std::process::Stdio::from(
+                std::fs::File::create(&log_path).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .unwrap(),
+            ))
             .spawn()
             .unwrap();
         let mut server = Server {
@@ -80,8 +93,9 @@ fn start_hbbs() -> Server {
         if wait_until_ready(&mut server) {
             return server;
         }
+        last_log = std::fs::read_to_string(&log_path).unwrap_or_default();
     }
-    panic!("hbbs did not start within three attempts");
+    panic!("hbbs did not start within three attempts; last startup log:\n{last_log}");
 }
 
 /// Readiness: the console answers `rs` once the listeners are up.

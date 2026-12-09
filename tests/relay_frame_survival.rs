@@ -44,10 +44,20 @@ async fn start_hbbr() -> Relay {
     let addr = SocketAddr::new(non_loopback_ipv4(), port);
 
     let dir = TempDir::new().unwrap();
+    let log_path = dir.path().join("hbbr.log");
     let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
         .arg("-p")
         .arg(port.to_string())
         .current_dir(dir.path())
+        .stdout(std::process::Stdio::from(
+            std::fs::File::create(&log_path).unwrap(),
+        ))
+        .stderr(std::process::Stdio::from(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap(),
+        ))
         .spawn()
         .unwrap();
     let mut relay = Relay {
@@ -62,11 +72,13 @@ async fn start_hbbr() -> Relay {
             return relay;
         }
         if let Ok(Some(status)) = relay.child.try_wait() {
-            panic!("hbbr exited during startup with {status}");
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("hbbr exited during startup with {status}; last startup log:\n{log}");
         }
         hbb_common::sleep(0.2).await;
     }
-    panic!("hbbr did not start listening within 10s");
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    panic!("hbbr did not start listening within 10s; last startup log:\n{log}");
 }
 
 /// rustdesk/rustdesk-server#712: malformed input on the relay port used to be

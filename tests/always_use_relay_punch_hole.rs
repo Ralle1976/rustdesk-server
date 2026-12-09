@@ -38,11 +38,12 @@ impl Drop for Server {
     }
 }
 
-/// Environment settings that change which path a punch-hole request takes must
-/// not leak in from the caller's shell; the test sets its own value explicitly.
+/// Environment settings that change which path a punch-hole request takes or
+/// the start-up self-check must not leak in from the caller's shell; the test
+/// sets its own values explicitly.
 fn isolated_command(program: &str) -> Command {
     let mut command = Command::new(program);
-    for name in ["DB_URL", "RELAY_SERVERS", "ALWAYS_USE_RELAY"] {
+    for name in ["DB_URL", "RELAY_SERVERS", "ALWAYS_USE_RELAY", "TEST_HBBS"] {
         for (key, _) in std::env::vars_os() {
             if key
                 .to_str()
@@ -61,10 +62,12 @@ mod common;
 async fn start_hbbs() -> Server {
     // A port can be taken between the reservation and the child binding it, so
     // a child that dies during startup is retried with a fresh neighborhood.
+    let mut last_log = String::new();
     for _ in 0..3 {
         let port = common::reserve_ports();
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("db_v2.sqlite3");
+        let log_path = dir.path().join("hbbs.log");
         let child = isolated_command(env!("CARGO_BIN_EXE_hbbs"))
             .arg("-p")
             .arg(port.to_string())
@@ -73,6 +76,15 @@ async fn start_hbbs() -> Server {
             .env("DB_URL", &db_path)
             .env("ALWAYS_USE_RELAY", "Y")
             .current_dir(dir.path())
+            .stdout(std::process::Stdio::from(
+                std::fs::File::create(&log_path).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .unwrap(),
+            ))
             .spawn()
             .unwrap();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -85,8 +97,9 @@ async fn start_hbbs() -> Server {
         if wait_until_ready(&mut server).await {
             return server;
         }
+        last_log = std::fs::read_to_string(&log_path).unwrap_or_default();
     }
-    panic!("hbbs did not start within three attempts");
+    panic!("hbbs did not start within three attempts; last startup log:\n{last_log}");
 }
 
 /// Readiness: the TCP punch-hole listener accepts and the UDP service answers

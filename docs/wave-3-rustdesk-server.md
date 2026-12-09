@@ -94,3 +94,40 @@ flag and for WebSocket requests is unchanged.
 5. **Optional consolidation.** Port parsing of `hbbs` and `hbbr` still lives in
    two `main()` functions with different environment semantics; a shared parse
    helper remains a candidate for a dedicated refactor wave.
+
+## Wave 3 QA consolidation (cross-audit pass)
+
+An independent cross-family audit (subq-savant-1.4, model family distinct from
+the builder) reviewed the Wave 3 diff. Verdict: the forced-relay fix is a real
+end-user fix and the integration test discriminates the bug — with the old
+helper the test receives `FetchLocalAddr` and fails. No defect was found in
+`is_same_intranet` or its call site.
+
+Findings were verified against the repository before acting:
+
+- **Fixed (local_patch):** `always_use_relay_punch_hole` spawned `hbbs`
+  without capturing its output, so the changelog's claim that integration
+  tests capture the spawned server's output was not true for this test. All
+  integration tests that spawn `hbbs`/`hbbr` now pipe the child's
+  stdout/stderr into a log file inside the test's temporary directory and
+  include that log when start-up fails.
+- **Fixed (local_patch):** the test environments now also scrub a stray
+  `TEST_HBBS` so the caller's shell cannot point hbbs' start-up self-check at
+  a foreign target (`BIND` affects `hbbr` only, and the relay tests bind via
+  `-p`, so it is not scrubbed).
+- **Accepted:** fixed readiness/receive timeouts stay as they are; they match
+  the parameters of the existing suite and were stable across runs. Changing
+  them would diverge the Wave 3 test from the established pattern.
+- **Accepted:** the upstream architectural limitation stands: `ALWAYS_USE_RELAY`
+  is advisory to the client (hbbs stops advertising the shortcut and marks the
+  NAT type; it cannot stop a modified client from dialing directly). Not
+  addressable server-side, inherited from upstream.
+- **Rejected (false positive):** the audit claimed the changelog's "console
+  command leaves the relay list untouched" test claim was unbacked;
+  `console_always_use_relay` asserts exactly that (`rs` output stays verbatim
+  before/after the toggles).
+
+Final verification after the fixes: `cargo build --locked` and
+`cargo test --locked --all-features` pass with **43 passed, 0 failed**; clippy
+reports no errors or unused warnings. No secrets, absolute local paths, private
+IPs, or AI artifacts in the diff.
