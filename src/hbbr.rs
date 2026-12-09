@@ -2,7 +2,7 @@ use clap::App;
 mod common;
 mod relay_server;
 use flexi_logger::*;
-use hbb_common::{config::RELAY_PORT, ResultType};
+use hbb_common::{bail, config::RELAY_PORT, ResultType};
 use relay_server::*;
 mod version;
 
@@ -45,10 +45,16 @@ fn main() -> ResultType<()> {
         .value_of("key")
         .map(str::to_owned)
         .unwrap_or_else(|| common::get_arg("KEY"));
-    start_with_bind(
-        bind_addr,
-        matches.value_of("port").unwrap_or(&port.to_string()),
-        &key,
-    )?;
+    let port = matches
+        .value_of("port")
+        .map(str::to_owned)
+        .unwrap_or_else(|| port.to_string());
+    // The websocket listener sits on PORT+2, which must still fit a u16; the
+    // same range is enforced for hbbs.
+    let port: i32 = port.parse()?;
+    if !(3..=65533).contains(&port) {
+        bail!("Invalid port: {port} must be between 3 and 65533");
+    }
+    start_with_bind(bind_addr, &port.to_string(), &key)?;
     Ok(())
 }
