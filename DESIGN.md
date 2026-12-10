@@ -1,0 +1,81 @@
+# DESIGN.md — rustdesk-server (fork)
+
+Design contract for a headless Rust server. There is no GUI, no web
+frontend and no colors to pick: the "surface" an operator touches is the
+loopback console, the log stream and the metrics exposition. This document
+pins how those surfaces look and feel, so every wave ships the same
+operator experience. (A future web console, if ever built, must re-pass the
+`anti-slop-design` standard before a single line of CSS.)
+
+## Aesthetic direction
+
+- Domain & references: infrastructure tools that respect the terminal —
+  upstream `rustdesk-server`'s plain console answers, and the reply style of
+  classic network daemons (ftp/redis style one-shot command ports).
+- Surface mode: raw text over TCP, ASCII only, no ANSI colors, no emoji, no
+  box-drawing in machine-read outputs.
+
+## Console contract
+
+- **Command grammar:** `bare command` queries, `command <arg>` sets — with a
+  one-letter-or-short alias, and every command listed in `h` help. New
+  commands follow it exactly (`quota`, `drain`, `history`; existing style:
+  `tb`, `sb`, `sessions(s)`, `kill(k)`).
+- **Answers:** exactly one response per command connection. Query answers
+  are value lines or stable line lists; set answers mirror the value line of
+  the equivalent query (`tb 512` answers like bare `tb`).
+- **Definite answers:** an invalid argument never silently does nothing — it
+  answers the current state (see `always-use-relay` rejection and `kill`
+  `true`/`false`). An operator must always learn what the server decided.
+- **Line formats:** stable column order, space-separated, consistent decimal
+  formatting (`{:.2}MB`, `{kb/s}kb/s` as today). The `history` line is a
+  strict superset of the `sessions` line so an operator learns one shape.
+- **Numbers:** plain ASCII digits, SI-friendly suffixes as in the existing
+  commands (no locale formatting).
+- **Errors:** one `warn` log line per denied action; console replies stay
+  factual (`true`/`false`, state echoes), never apologetic prose.
+
+## Metrics exposition contract
+
+- Prometheus text format **0.0.4**, `Content-Type: text/plain; version=0.0.4`.
+- Namespace `rustdesk_relay_*` (relay), `rustdesk_hbbs_*` reserved for hbbs.
+- Every metric carries HELP and TYPE lines; counters end in `_total`; gauges
+  do not.
+- **Label discipline:** low-cardinality, non-identifying labels only (e.g.
+  `version`). No client IDs, pair ids, IP addresses, no per-session series.
+- One exposition block per scrape, deterministic line order (metric name
+  order), no timestamps.
+
+## Logging contract
+
+- Levels: `info` for lifecycle lines (pair-up/teardown, listener binds),
+  `warn` for denials and failures, one line per event — no per-leg spam.
+- No secrets, no key material, no absolute local paths in log lines.
+- Address lines use the same `<ip>:<port>` shape the console already prints.
+
+## Layout & elevation (applies to the text surfaces)
+
+- Blank-line separation only where a block boundary helps a human
+  (`h` help groups, multi-line query answers); metric exposition uses the
+  standard HELP/TYPE/sample grouping.
+- No decorative separators (`====`), no banner art.
+
+## Typography
+
+- Monospace terminal, ASCII only; no fonts to choose. Help text wraps at
+  ~80 columns.
+
+## Motion
+
+- None (headless). Not applicable by construction.
+
+## Forbidden in this repo
+
+- ANSI color codes or emoji in console/metrics/log output.
+- Interactive (multi-line, prompt-based) console protocol — the console is
+  one-shot per connection.
+- Identity-bearing metric labels or logged key material.
+- Any new non-loopback listener without an explicit, documented environment
+  variable the operator sets deliberately.
+- AI-purple anything — there is no UI, and if one ever appears it starts
+  from the `anti-slop-design` hard bans, not from scratch.

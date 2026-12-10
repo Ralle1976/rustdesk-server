@@ -1,0 +1,137 @@
+# ROADMAP — rustdesk-server (fork of rustdesk/rustdesk-server)
+
+Planning document for this fork on top of the upstream RustDesk server. It
+records the benchmark target, the honest product state, the wave history and
+the Wave 5 scope. Companion documents: `docs/SPEC_WALL.md` (functional spec),
+`docs/ACCEPTANCE_TESTS.md` (observable checks), `DESIGN.md` (output/design
+contract), `docs/environment-variables.md` (shipped configuration surface),
+`CHANGELOG.md` (what landed).
+
+> Release gate: closed. Nothing is merged, tagged, deployed or published
+> without an explicit owner GO. Latest released tag is `1.1.16`; the tree says
+> `1.1.17` with everything new under the changelog `Unreleased` section.
+
+---
+
+## 1. Vision & benchmark pin
+
+**Vision:** the operable, self-hosted RustDesk relay: a fork an operator can
+run on a public host, observe live, control at runtime, and bound per client —
+without RustDesk Server Pro and without guessing with `netstat`.
+
+**Benchmark pins (public, user-visible behaviour only):**
+
+| Benchmark | What it offers | Our differentiation |
+|---|---|---|
+| rustdesk/rustdesk-server (upstream OSS) | `tb, sb, ls, dt, t, usage` console, block/blacklists, SQLite peer store | the reference we fork from; no live view, no control, no quotas |
+| RustDesk Server Pro (managed tier) | web console, per-client billing/throttling, logs, API | we stay loopback-console-first, zero extra services, DB-less relay |
+| generic managed relays (hosted plans) | per-key quotas, metrics endpoints, session history, drain/maintenance modes | we ship the same operator capabilities as plain text on loopback ports |
+
+**15-minute OSS substitution test** (re-run each wave; if a stock OSS relay or
+a trivial config already delivers 70–80% of the value, stop): upstream OSS
+cannot answer "what is relaying right now", "close this one session", "cap
+this one client", "give Prometheus something to scrape", "what did this client
+do last night", or "drain the relay for maintenance". None of the six answers
+exists in stock upstream; each Wave 5 item closes one of them. The fork keeps
+its reason to exist.
+
+---
+
+## 2. Honest product state (validated 2026-12-10)
+
+- **What carries:** hbbs/hbbr run upstream-compatible, `cargo test --locked
+  --all-features` is green at 50/50 (39 unit + 11 real-binary integration
+  tests), clippy clean in changed hunks, zero-leak gates green. The relay has
+  a live view (`sessions`) and per-session control (`kill`) on the loopback
+  console.
+- **Where it is still short:** quota (per client), metrics (machine-readable),
+  history (past sessions), drain (maintenance) — exactly the gaps listed in
+  the Wave 4 handover and the fleet roadmap ledger. All four are specified in
+  this wave; none is implemented yet.
+- **Schieflage (being corrected by this blueprint):** the fork accumulated
+  waves of features without a frozen spec wall; `relay_server.rs` and
+  `rendezvous_server.rs` remain upstream-sized single modules (~1.3k/~1.7k
+  lines) which blocks disjoint parallel slicing. The blueprint below turns
+  Wave 5 into ordered serial slices instead of pretending parallelism.
+- **Refactor debt:** splitting `relay_server.rs` / `rendezvous_server.rs` is
+  deliberately deferred until the upstream PRs (#758/#764/#765) are merged, so
+  cherry-picks stay clean. It is a Wave 6 candidate behind the upstream-sync
+  gate.
+
+## 3. Wave history (shipped, on `master` unless noted)
+
+- **Wave 1–2:** upstream hygiene fixes (port bounds, registration ordering,
+  address validation, frame limits), module split of `common.rs`, changelog +
+  release checklist, k8s probes.
+- **Wave 3:** forced-relay fix (upstream #677): `ALWAYS_USE_RELAY` no longer
+  defeated by the same-intranet shortcut; runtime toggle applies without
+  restart; integration tests. PR #1 open.
+- **Wave 4:** relay operability: `sessions` (`s`) live view and `kill` (`k`)
+  on the hbbr loopback console, with cross-audit hardening. PR #2 open.
+  Tag `1.1.17` and upstream PR sync (#758/#764/#765) stay `waiting_go`.
+
+---
+
+## 4. Wave 5 scope — operator guardrails & observability (this wave: spec freeze)
+
+Stage-1 blueprint wave (zero product code). Four features, each specified in
+`docs/SPEC_WALL.md` with observable checks in `docs/ACCEPTANCE_TESTS.md`.
+Clear A/B separation per the enterprise-blueprint mandate:
+
+### (A) V1 core scope — concrete and fully testable
+
+1. **Per-ID relay quota.** Concurrent-pair cap keyed by the client ID both
+   legs announce in `RequestRelay.id`. Off by default (`MAX_SESSIONS_PER_ID=0`
+   preserves upstream behaviour). Rejection closes both legs and counts a
+   denial; no protocol change to clients.
+2. **Drain mode.** Console toggle `drain <on|off>`, bare `drain` queries.
+   While on: no new pairs, no new waiting legs; running sessions keep
+   relaying; `sessions`/`kill` keep working. Process-local state; restart
+   clears it (documented).
+3. **Relay metrics.** `GET /metrics` in Prometheus text format 0.0.4 on a
+   dedicated listener, loopback-only by default (port 21120), opt-out via
+   `METRICS_PORT=0`, override via `METRICS_BIND` (explicit ops decision).
+   Low-cardinality labels only; never per-session identities.
+4. **Session history.** Bounded in-memory ring (default 512 entries,
+   `HISTORY_CAPACITY` env, `0` disables), surviving `usage` teardown. Console
+   `history [n]` and `history clear`.
+
+### (B) Prepared modular extension hooks (reserved, not built now)
+
+- `MAX_SESSIONS_PER_IP` (quota key: source address) and a waiting-leg cap —
+  reserved env names, not accepted until implemented.
+- JSONL/file sink for history with a documented redaction policy.
+- `rustdesk_hbbs_*` metric namespace reserved for a later hbbs slice
+  (registrations, punch requests, online-status load).
+- Protocol-level quota rejection message (instead of socket close) once
+  coordinated with upstream clients.
+- Persistent history (SQLite) — only if a real forensics need appears; the
+  relay stays DB-less by upstream design.
+
+### Sequencing & slicing
+
+`relay_server.rs` is the shared seam, so the build wave runs **serial ordered
+slices** on one worker each (quota → drain → history → metrics), each slice
+with its own tests green before the next starts. Splitting the module for
+parallel slicing stays gated behind upstream sync (Wave 6 candidate). Test
+budget per slice: unit + one real-binary integration test, `cargo test
+--locked --all-features` green, clippy clean in changed hunks.
+
+### Non-goals (this wave and beyond, unless re-decided)
+
+- No RustDesk Pro parity features: web console, REST API, user accounts, RBAC.
+- No database in hbbr.
+- No non-loopback console. The metrics listener is read-only and loopback by
+  default; a wider bind is an explicit operator decision.
+- No client-protocol changes (the client-facing behaviour of a quota denial
+  is "socket closed", same class as today's invalid-key close).
+- No release actions: tag, publish, deploy stay behind owner GO.
+
+## 5. Wave 6+ candidates (discovery backlog, not scheduled)
+
+- Module split `relay_server.rs` / `rendezvous_server.rs` — **gated on the
+  upstream PRs (#758/#764/#765) landing**, so cherry-picks stay clean.
+- hbbs metrics slice on the reserved `rustdesk_hbbs_*` namespace.
+- Waiting-leg cap and per-IP quota key from the (B) hooks if abuse patterns
+  demand them.
+- Upstream-PR follow-ups and tag `1.1.17` release whenever owner GO arrives.

@@ -1,0 +1,253 @@
+# SPEC WALL — rustdesk-server Wave 5 (spec freeze, zero product code)
+
+Functional specification for the Wave 5 operator guardrails: per-ID quota,
+drain mode, relay metrics and session history. Written before any product
+code changes; the build wave implements against this document and
+`docs/ACCEPTANCE_TESTS.md`. Console conventions and output rules live in
+`DESIGN.md`.
+
+Grounding facts from the current tree (verified 2026-12-10, `src/relay_server.rs`):
+
+- A relay leg announces itself with `RequestRelay { id, uuid, licence_key, … }`
+  (`libs/hbb_common/protos/rendezvous.proto`): `id` is the client's RustDesk
+  ID, `uuid` is the client-chosen pair id.
+- `PEERS` (waiting legs, 30s expiry), `USAGE` (per-`<ip>:<port>` traffic, wiped
+  at teardown) and `SESSIONS` (active pairs keyed by pair id, recorded at
+  pair-up in `make_pair_`, removed after `relay()` returns) are the existing
+  registries. `WaitingPeer` currently stores generation, address and stream —
+  **not** the announced client ID.
+- The loopback console dispatches `h, tb, sb, ls, dt, t, usage(u),
+  sessions(s), kill(k), blocklist(B), ba/br, Ba/Br` with the convention
+  "bare command queries, argument sets".
+- No HTTP framework is in active use by the binaries (`axum` is declared but
+  unused), so the metrics transport must not pull in a framework.
+
+---
+
+## 1. Produktleiter: benchmark & substitution view
+
+Managed relay offerings sell exactly these four capabilities; upstream OSS has
+none of them. The 15-minute tests below are written from the operator's seat
+(loopback console + a scraper), each must fail before its feature exists and
+pass after:
+
+| Question an operator asks | Today (upstream + fork) | After Wave 5 |
+|---|---|---|
+| "Cap this one client before it eats my relay." | only process-wide `TOTAL_BANDWIDTH`; manual IP blocklist after the damage | `MAX_SESSIONS_PER_ID` guard, denial counted and visible |
+| "Patch the relay without cutting live sessions." | `kill` per pair id, one at a time; new pairs keep arriving during the window | `drain on` → finish live sessions in peace, flip back |
+| "Feed my monitoring." | poll the console with `nc` and parse prose | `GET /metrics` scrape, text format 0.0.4, loopback default |
+| "What did that client do last night?" | `usage` rows vanish at teardown; only `info` logs | `history` keeps the last N finished sessions with traffic |
+
+None of these is replaceable by a stock config tweak or a wrapper script
+without re-implementing the feature — substitution check passes.
+
+**Tier classification (operator value):**
+
+- **Tier 1** — must-have for the "operable relay" goal: per-ID quota, drain
+  mode, metrics endpoint.
+- **Tier 2** — high value, bounded scope: in-memory session history.
+- **Tier 3** — reserved hooks, not built this wave: per-IP quota key,
+  waiting-leg cap, history file sink, hbbs metrics, protocol-level rejection
+  message, persistent history.
+
+---
+
+## 2. Architekt: data model & integration points
+
+All state stays in `hbbr` (`src/relay_server.rs`) unless noted. New globals
+follow the existing `lazy_static` + atomics pattern; nothing persists to disk.
+
+### 2.1 New state
+
+| Item | Type | Purpose |
+|---|---|---|
+| `MAX_SESSIONS_PER_ID` | `AtomicUsize` (pairs), init from env `MAX_SESSIONS_PER_ID` | concurrent-pair cap per client ID; `0` = unlimited (default) |
+| `ACTIVE_PER_ID` | `RwLock<HashMap<String, usize>>` | live pair count per announced client ID, maintained at pair-up/pair-down |
+| `DRAINING` | `AtomicBool` | drain mode flag |
+| `HISTORY` | `RwLock<VecDeque<HistoryEntry>>` (capacity-capped ring) | finished-session audit ring |
+| `HISTORY_CAPACITY` | `AtomicUsize`, init from env `HISTORY_CAPACITY` | ring cap, `0` disables recording |
+| `SESSIONS_TOTAL`, `SESSIONS_DENIED_TOTAL`, `BYTES_TOTAL` | `AtomicU64` | lifetime counters for metrics |
+| `METRICS_PORT` / `METRICS_BIND` | start-up config, init from env | metrics listener; default `21120` on `127.0.0.1`, `0` disables |
+
+`WaitingPeer` gains the announced client ID so pair-up knows both legs' IDs
+(the second leg's ID arrives in its own `RequestRelay` at pair time).
+
+### 2.2 Pair-up flow (quota + drain + counters)
+
+In `make_pair_`, when the second leg pairs with a waiting leg:
+
+1. Drain gate: if `DRAINING`, close both legs, log one `warn` line, increment
+   `SESSIONS_DENIED_TOTAL` (reason `drain`), do not record history.
+2. Quota gate: join both announced IDs; for each distinct ID, if
+   `MAX_SESSIONS_PER_ID > 0` and `ACTIVE_PER_ID[id] >= cap`, close both legs,
+   log one `warn` line, increment `SESSIONS_DENIED_TOTAL` (reason `quota`),
+   do not record history.
+3. Otherwise: existing pair-up continues unchanged, plus
+   `ACTIVE_PER_ID[id] += 1` for each distinct announced ID and
+   `SESSIONS_TOTAL += 1`.
+
+Pair-down (existing teardown) mirrors step 3: decrement both IDs, remove
+empty entries, append the history entry from `SESSIONS` + final `USAGE`
+numbers + end reason (`closed`, `killed`, `error`).
+
+**Rejected alternative:** enforcing quota at park time — impossible correctly,
+because the waiting leg does not know its future peer's ID. The park-time
+flood exposure (unlimited 30s-bounded waiting legs per ID) stays a known
+residual risk; the waiting-leg cap is a Tier 3 hook.
+
+**Rejected alternative:** a protobuf-level denial message — a client-protocol
+change that needs upstream coordination; the (B) hook keeps the door open.
+
+### 2.3 Console commands (loopback, existing conventions)
+
+| Command | Behaviour |
+|---|---|
+| `quota` | reply: configured cap + top 20 IDs by active pairs (`<id>: <n>` lines) |
+| `quota <n>` | set cap live, range `0..=65535`; `0` disables; reply mirrors `tb`-style value line |
+| `drain` | reply: `DRAINING: on` / `DRAINING: off` |
+| `drain on` / `drain off` | flip the flag; reply mirrors the `always-use-relay` reply style |
+| `history [n]` | last `n` (default 20) finished sessions, newest first, one line each: pair id, both leg addresses, both announced IDs, duration, transferred MB, end reason |
+| `history clear` | wipe the ring; reply `cleared` |
+| help (`h`) | lists every new command, long and short forms per existing style |
+
+**Argument parsing (explicit, mirroring upstream behaviour):** `history`
+checks the literal subcommand `clear` first, then parses the argument as a
+row count; any other value (non-numeric, out of range, `drain banana`) leaves
+state unchanged and answers the same output as the bare query — the existing
+commands (`tb abc`, `always-use-relay Z`) behave exactly this way, so an
+operator always gets the current state as the answer and never an error
+envelope. `drain` accepts only `on`/`off` as setters.
+
+Out of scope for the console: setting `HISTORY_CAPACITY` or the metrics
+listener at runtime (start-up config only in V1).
+
+### 2.4 Metrics endpoint
+
+- Dedicated `TcpListener`, default `127.0.0.1:21120`; `METRICS_PORT=0`
+  disables; `METRICS_BIND` overrides the bind address (documented as an
+  explicit operator decision — the endpoint is read-only but exposes
+  counters).
+- Minimal hand-rolled HTTP: answer `GET /metrics` with `200 OK`,
+  `Content-Type: text/plain; version=0.0.4`, exposition lines; every other
+  request path/method gets `404` and the socket closes. No request body
+  parsing.
+- Exposed metrics (all `rustdesk_relay_*`, HELP/TYPE lines mandatory):
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `rustdesk_relay_sessions_active` | gauge | `SESSIONS` length |
+| `rustdesk_relay_sessions_waiting` | gauge | `PEERS` length |
+| `rustdesk_relay_sessions_total` | counter | lifetime pair-ups |
+| `rustdesk_relay_sessions_denied_total` | counter | quota + drain denials |
+| `rustdesk_relay_bytes_total` | counter | lifetime relayed bytes, monotonic via a process-lifetime counter fed by the usage ticks |
+| `rustdesk_relay_history_entries` | gauge | ring length |
+| `rustdesk_relay_drain_active` | gauge | `1` while draining |
+| `rustdesk_build_info{version="…"}` | gauge | constant `1`, labels: version only |
+
+**Label discipline:** no client IDs, no pair ids, no IP addresses — labels
+stay low-cardinality and non-identifying. If a future slice needs richer
+dimensions, it must re-pass this rule.
+
+### 2.5 Tier map
+
+| Feature | Tier | Rationale |
+|---|---|---|
+| Per-ID quota | 1 | closes the last unbounded-resource hole |
+| Drain mode | 1 | completes the W4 operate loop (see → act → wind down) |
+| Metrics endpoint | 1 | hosted competitors expose metrics by default |
+| Session history | 2 | forensics value with bounded, memory-only scope |
+| Hooks (§B) | 3 | reserved names only, no behaviour |
+
+---
+
+## 3. Security, privacy & zero-leak (zero-code threat model)
+
+**Trust boundaries:**
+
+1. **Loopback operator** — any local process can send console commands and
+   scrape metrics (pre-existing property of the loopback transports). New
+   commands add no new transport; `kill`, `drain`, `history` inherit the same
+   boundary. `history` exposes exactly what `sessions`/`usage` already expose
+   to loopback, plus announced IDs — same trust domain.
+2. **Relay clients (untrusted)** — can announce arbitrary `id` strings and
+   pair ids. The quota key is therefore attacker-chosen text: treated as an
+   opaque bounded string (cap stored ID length; drop IDs beyond a sane bound,
+   e.g. 512 bytes, before using them as keys), never parsed, never trusted.
+   Key-insight: a hostile client cannot exhaust another ID's slots unless it
+   announces that ID — the same spoofing surface the relay protocol already
+   has (the announced ID is used for addressing today). Quota is an
+   availability guard, not an authentication boundary.
+3. **Scraper** — `GET /metrics` is read-only, default loopback, no labels with
+   identities; a wider `METRICS_BIND` is the operator's decision and the docs
+   must say "put a reverse proxy with auth in front".
+
+**Rollenmatrix (OSS single-role reality):**
+
+| Role | Console | Metrics | Quota/drain control |
+|---|---|---|---|
+| Local operator (loopback) | full | read | yes |
+| Remote scraper (via METRICS_BIND) | none | read-only | none |
+| Relay client | none | none | none |
+
+RBAC/user roles do not exist in the OSS server (single-operator model); a
+Pro-style RBAC layer is out of scope. Mandanten-isolation = the pair id +
+leg socket isolation upstream provides; quota does not change it.
+
+**Invariants:**
+
+- No new non-loopback listener by default; metrics listener is the only new
+  network surface and defaults to `127.0.0.1`.
+- Metrics/historical data never contains secrets or key material.
+- Drain and quota state are process-local; no remote settable state.
+- History ring is memory-bounded; `0` disables; teardown on every path (see
+  acceptance tests) so entries cannot leak.
+- Zero-leak gate applies to docs and tests: no secrets, no absolute local
+  paths, no private IPs/hostnames, no AI artifacts; tests use RFC 5737/3849
+  documentation addresses.
+
+**Accepted residual risks (documented, not fixed by Wave 5):**
+
+- Waiting-leg flood per ID (30s-bounded, upstream exposure; Tier 3 hook).
+- Announced-ID spoofing re-points quota accounting (protocol-inherent; the
+  operator's real lever against abuse stays blocklist + `kill`).
+- The pre-existing X-Real-IP/X-Forwarded-For trust on the WebSocket port
+  (upstream issue #634) — quota keys are IDs, not IPs, so it does not add a
+  new bypass.
+
+---
+
+## 4. UX/Handling (operator ergonomics)
+
+Headless product: the console, the metric exposition and the log lines are
+the UX. Contract in `DESIGN.md`; the essentials:
+
+- Every new command follows the existing "bare = query, argument = set"
+  convention, with a short alias, and appears in `h` help.
+- Replies are plain ASCII, stable column order, parseable line formats; the
+  `history` line is a strict superset of the `sessions` line format so an
+  operator learns one shape.
+- Failure answers are definite: `drain` answers its state even when the flag
+  did not change (invalid argument), `kill` already answers `false` for an
+  unknown id — quota set with an out-of-range value answers the current value
+  unchanged, mirroring `tb`.
+- Log discipline: exactly one `warn` line per denial (no per-leg spam); one
+  `info` line at pair-up/teardown as today.
+
+---
+
+## 5. QA view
+
+Build-wave slicing: the four features land as serial slices in the order
+quota → drain → history → metrics (shared seam in `relay_server.rs`), each
+slice appending its verification record to `docs/ACCEPTANCE_TESTS.md` before
+the next starts.
+
+Every feature ships with unit tests
+
+Every feature ships with unit tests (registry/console logic, in-module) and
+one real-binary integration test (loopback console + sockets, per the
+existing test style in `tests/`). The deterministic checks live in
+`docs/ACCEPTANCE_TESTS.md`; the build wave runs `cargo test --locked
+--all-features` and `cargo clippy --locked --all-features --all-targets` with
+findings only outside changed hunks accepted. Maturity in the fleet roadmap
+only moves when that evidence exists.
