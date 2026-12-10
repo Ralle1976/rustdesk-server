@@ -45,9 +45,11 @@ type WaitingPeer = (Arc<()>, SocketAddr, Box<dyn StreamTrait>, String);
 /// sender clone stays in `make_pair_`, so `changed()` never reports a closed
 /// channel even when a reused pair id replaces the map entry.
 ///
-/// `id_a` / `id_b` are the two announced client IDs stored at pair-up, so
-/// pair-down decrements exactly what pair-up incremented and appends exactly
-/// one history entry, even across pair-id reuse (SPEC_WALL §2.2).
+/// `id_a` / `id_b` are the two announced client IDs stored at pair-up, so an
+/// owned pair-down decrements exactly what pair-up incremented and appends
+/// exactly one history entry, even across pair-id reuse (SPEC_WALL §2.2). A
+/// pair whose entry was replaced still releases its own slots in
+/// `finish_pair`.
 #[derive(Clone)]
 struct SessionInfo {
     start: std::time::Instant,
@@ -446,6 +448,55 @@ async fn release_pair_ids(ids: &[String]) {
     }
 }
 
+/// Runs the single teardown path for one finished pair (SPEC_WALL §2.2). The
+/// registry entry and the history entry are ownership-checked, so a reused
+/// client-chosen pair id cannot have its replacement removed or accounted for.
+/// The slots this pair-up took are released either way: from the stored pair's
+/// own IDs while the entry is ours, otherwise from the IDs this pair announced
+/// at admission — exactly what its pair-up incremented (Q13).
+async fn finish_pair(
+    uuid: &str,
+    a: SocketAddr,
+    b: SocketAddr,
+    pair_a: &str,
+    pair_b: &str,
+    end: RelayEnd,
+) {
+    let owned = {
+        let mut sessions = SESSIONS.write().await;
+        match sessions
+            .get(uuid)
+            .filter(|stored| stored.a == a && stored.b == b)
+        {
+            Some(stored) => {
+                let ids = (stored.id_a.clone(), stored.id_b.clone());
+                sessions.remove(uuid);
+                Some(ids)
+            }
+            None => None,
+        }
+    };
+    match owned {
+        Some((id_a, id_b)) => {
+            release_pair_ids(&[id_a.clone(), id_b.clone()]).await;
+            record_history(HistoryEntry {
+                uuid: uuid.to_owned(),
+                a,
+                b,
+                id_a,
+                id_b,
+                elapsed_secs: end.elapsed_secs,
+                total_bits: end.total_bits,
+                reason: end.reason,
+            })
+            .await;
+        }
+        // The entry was replaced by a pair with the same client-chosen id: the
+        // ended pair still releases its own slots, but never the replacement's.
+        None => release_pair_ids(&[pair_a.to_owned(), pair_b.to_owned()]).await,
+    }
+}
+
 /// The bare/setter console reply for `quota`: configured cap plus the top 20
 /// IDs by live pair count (SPEC_WALL §2.3).
 async fn quota_view(cap: usize) -> String {
@@ -489,7 +540,7 @@ async fn history_view(limit: usize) -> String {
         let _ = writeln!(
             res,
             "{}: {} <-> {}, {}s {:.2}MB, {}, {} <-> {}",
-            entry.uuid,
+            display_id(&entry.uuid),
             entry.a,
             entry.b,
             entry.elapsed_secs,
@@ -850,7 +901,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                         let _ = writeln!(
                             res,
                             "{}: {} <-> {}, {}s {:.2}MB {}kb/s",
-                            uuid,
+                            display_id(&uuid),
                             session.a,
                             session.b,
                             session.start.elapsed().as_secs(),
@@ -862,7 +913,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                         let _ = writeln!(
                             res,
                             "{}: {} <-> {}, {}s",
-                            uuid,
+                            display_id(&uuid),
                             session.a,
                             session.b,
                             session.start.elapsed().as_secs()
@@ -878,7 +929,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 .collect();
             waiting.sort_by(|a, b| a.0.cmp(&b.0));
             for (uuid, addr) in waiting {
-                let _ = writeln!(res, "{}: waiting from {}", uuid, addr);
+                let _ = writeln!(res, "{}: waiting from {}", display_id(&uuid), addr);
             }
         }
         Some("kill" | "k") => {
@@ -1085,6 +1136,9 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
     if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
+                // The pair id is attacker-chosen text: escape it before it
+                // reaches a log line (SPEC_WALL §3).
+                let log_uuid = display_id(&rf.uuid);
                 if !key.is_empty() && rf.licence_key != key {
                     log::warn!("Relay authentication failed from {} - invalid key", addr);
                     return;
@@ -1097,7 +1151,8 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         // refused pair closes both legs by dropping them, and
                         // a live override of the cap gates new pair-ups only
                         // (SPEC_WALL §2.2).
-                        match admit_pair(&[rf.id.clone(), waiting_id.clone()]).await {
+                        let pair_ids = [rf.id.clone(), waiting_id.clone()];
+                        match admit_pair(&pair_ids).await {
                             Admission::Admitted => {}
                             Admission::Denied(reason) => {
                                 let fingerprint = match reason {
@@ -1111,7 +1166,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                                 if warn_denial_once(&rf.uuid, &fingerprint).await {
                                     log::warn!(
                                         "Refused pair {} from {}: {:?} gate",
-                                        rf.uuid,
+                                        log_uuid,
                                         addr,
                                         reason
                                     )
@@ -1120,7 +1175,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             }
                         }
                         DENIAL_WARNS.lock().await.remove(&rf.uuid);
-                        log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
+                        log::info!("Relayrequest {} from {} got paired", log_uuid, addr);
                         let id = usage_id(&addr);
                         let (cancel, mut cancel_rx) = watch::channel(false);
                         USAGE.write().await.insert(id.clone(), Default::default());
@@ -1162,38 +1217,18 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             end.elapsed_secs
                         );
                         // The session is over: it leaves the console `sessions`
-                        // view together with its usage numbers. Only a stored
-                        // entry that still names these two legs is ours — a
-                        // reused client-chosen pair id must not have its
-                        // replacement deleted or accounted for.
-                        let stored_ids = {
-                            let mut sessions = SESSIONS.write().await;
-                            match sessions
-                                .get(&rf.uuid)
-                                .filter(|stored| stored.a == addr && stored.b == waiting_addr)
-                                .map(|stored| (stored.id_a.clone(), stored.id_b.clone()))
-                            {
-                                Some(ids) => {
-                                    sessions.remove(&rf.uuid);
-                                    Some(ids)
-                                }
-                                None => None,
-                            }
-                        };
-                        if let Some((id_a, id_b)) = stored_ids {
-                            release_pair_ids(&[id_a.clone(), id_b.clone()]).await;
-                            record_history(HistoryEntry {
-                                uuid: rf.uuid.clone(),
-                                a: addr,
-                                b: waiting_addr,
-                                id_a,
-                                id_b,
-                                elapsed_secs: end.elapsed_secs,
-                                total_bits: end.total_bits,
-                                reason: end.reason,
-                            })
-                            .await;
-                        }
+                        // view together with its usage numbers, and its slots
+                        // are released even when a reused pair id replaced the
+                        // registry entry (finish_pair).
+                        finish_pair(
+                            &rf.uuid,
+                            addr,
+                            waiting_addr,
+                            &pair_ids[0],
+                            &pair_ids[1],
+                            end,
+                        )
+                        .await;
                         USAGE.write().await.remove(&id);
                     } else {
                         // Drain gate at park time (SPEC_WALL §2.2): a leg that
@@ -1207,13 +1242,13 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             if warn_denial_once(&rf.uuid, "drain").await {
                                 log::warn!(
                                     "Refused waiting leg {} from {}: drain gate",
-                                    rf.uuid,
+                                    log_uuid,
                                     addr
                                 );
                             }
                             return;
                         }
-                        log::info!("New relay request {} from {}", rf.uuid, addr);
+                        log::info!("New relay request {} from {}", log_uuid, addr);
                         let generation = Arc::new(());
                         peers.insert(
                             rf.uuid.clone(),
@@ -1810,6 +1845,129 @@ mod tests {
         release_pair_ids(std::slice::from_ref(&id)).await;
         assert!(!ACTIVE_PER_ID.read().await.contains_key(&id));
         MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn reused_pair_id_still_releases_its_quota_slots() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
+        HISTORY_CAPACITY.store(0, Ordering::SeqCst);
+        let uuid = "reuse-quota-uuid";
+        let id_a = "reuse-quota-id-a";
+        let id_b = "reuse-quota-id-b";
+        let (a1, b1): (SocketAddr, SocketAddr) = (
+            "192.0.2.61:1000".parse().unwrap(),
+            "192.0.2.62:1001".parse().unwrap(),
+        );
+        let (a2, b2): (SocketAddr, SocketAddr) = (
+            "192.0.2.63:1002".parse().unwrap(),
+            "192.0.2.64:1003".parse().unwrap(),
+        );
+
+        for (a, b) in [(a1, b1), (a2, b2)] {
+            assert_eq!(
+                admit_pair(&[id_a.to_owned(), id_b.to_owned()]).await,
+                Admission::Admitted
+            );
+            SESSIONS.write().await.insert(
+                uuid.to_owned(),
+                SessionInfo {
+                    start: std::time::Instant::now(),
+                    a,
+                    b,
+                    cancel: watch::channel(false).0,
+                    id_a: id_a.to_owned(),
+                    id_b: id_b.to_owned(),
+                },
+            );
+        }
+        assert_eq!(ACTIVE_PER_ID.read().await.get(id_a).copied(), Some(2));
+
+        // The first pair ends after its registry entry was replaced by the
+        // second (same client-chosen pair id). It must still release its slots
+        // without touching the replacement's entry (Q13).
+        finish_pair(
+            uuid,
+            a1,
+            b1,
+            id_a,
+            id_b,
+            RelayEnd {
+                total_bits: 0,
+                elapsed_secs: 0,
+                reason: EndReason::Closed,
+            },
+        )
+        .await;
+        assert_eq!(
+            ACTIVE_PER_ID.read().await.get(id_a).copied(),
+            Some(1),
+            "an ended pair leaked its quota slot after pair-id reuse"
+        );
+        assert!(
+            SESSIONS.read().await.contains_key(uuid),
+            "the ended pair removed its replacement's entry"
+        );
+
+        finish_pair(
+            uuid,
+            a2,
+            b2,
+            id_a,
+            id_b,
+            RelayEnd {
+                total_bits: 0,
+                elapsed_secs: 0,
+                reason: EndReason::Closed,
+            },
+        )
+        .await;
+        assert!(!ACTIVE_PER_ID.read().await.contains_key(id_a));
+        assert!(!ACTIVE_PER_ID.read().await.contains_key(id_b));
+        assert!(!SESSIONS.read().await.contains_key(uuid));
+        HISTORY_CAPACITY.store(DEFAULT_HISTORY_CAPACITY, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn console_views_escape_control_characters_in_pair_ids() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        HISTORY_CAPACITY.store(DEFAULT_HISTORY_CAPACITY, Ordering::SeqCst);
+        HISTORY.write().await.clear();
+        let uuid = "bad\nforged-line";
+        SESSIONS.write().await.insert(
+            uuid.to_owned(),
+            SessionInfo {
+                start: std::time::Instant::now(),
+                a: "192.0.2.70:1000".parse().unwrap(),
+                b: "192.0.2.71:1001".parse().unwrap(),
+                cancel: watch::channel(false).0,
+                id_a: "id-a".to_owned(),
+                id_b: "id-b".to_owned(),
+            },
+        );
+        let out = check_cmd("sessions", Limiter::new(1.)).await;
+        assert!(
+            out.contains("bad\\x0aforged-line: "),
+            "a pair id must be escaped in the sessions view: {out}"
+        );
+        assert!(
+            !out.lines().any(|line| line.starts_with("forged-line")),
+            "a pair id forged an extra console line: {out}"
+        );
+        SESSIONS.write().await.remove(uuid);
+
+        record_history(history_entry(uuid, "id-a", "id-b")).await;
+        let out = check_cmd("history", Limiter::new(1.)).await;
+        assert!(
+            out.contains("bad\\x0aforged-line: "),
+            "a pair id must be escaped in the history view: {out}"
+        );
+        assert_eq!(
+            out.lines().count(),
+            1,
+            "a pair id must not forge extra reply lines: {out}"
+        );
+        HISTORY.write().await.clear();
     }
 
     #[tokio::test]

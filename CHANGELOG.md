@@ -13,6 +13,13 @@ documented here, newest first.
 
 ### Fixed
 
+- hbbr: a relay pair whose client-chosen pair id was reused by a concurrent
+  pair no longer leaks its per-ID quota slots. The single teardown path
+  releases the ended pair's own slots while leaving the replacement's entry
+  and history untouched.
+- hbbr: relay pair ids are escaped before they reach the `sessions` and
+  `history` console replies and the pair-up/denial log lines, so a crafted
+  pair id cannot forge extra console or log lines.
 - hbbs: `ALWAYS_USE_RELAY` is no longer defeated by the same-intranet shortcut.
   Peers behind the same public IP or on the same LAN were answered with
   `FetchLocalAddr` and connected directly, so a forced-relay deployment never

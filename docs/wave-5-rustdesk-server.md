@@ -161,3 +161,86 @@ concurrency and abuse decisions.
    env knobs (`MAX_SESSIONS_PER_ID`, `HISTORY_CAPACITY`, `METRICS_PORT`,
    `METRICS_BIND`) land there only when their feature ships — no spec/doc
    drift.
+
+## Stage 4 — final acceptance, defensive self-pentest & cross-audit
+
+Stage-4 QA on `fleet/job-mxhh202r-ce4285` (2026-12-10), building on the
+stage-3 branch (`7706cf9`, merged to `master`). Nothing was tagged, deployed
+or published; the release gate stays closed.
+
+### Baseline
+
+- `cargo test --locked --all-features`: the stage-3 tree was green at 68/68;
+  the stage-4 tree is green at **71/71** (18 lib, 36 hbbr unit, 17 real-binary
+  integration tests) after the two fixes below.
+- `cargo clippy --locked --all-features --all-targets`: exits clean; the only
+  `relay_server.rs` findings are the two pre-existing upstream warnings
+  (websocket handshake callback error size, websocket `recv` error
+  construction), both outside the changed hunks.
+- E2E smoke on a real `hbbr`: loopback console answers `h`, `quota`,
+  `quota abc`, `drain`, `drain on|off`; a scrape returns HTTP 200, text
+  format 0.0.4, a final LF and `rustdesk_build_info{version="1.1.17"}`;
+  `POST /metrics` and `GET /nope` answer 404; the process listens on the relay
+  port, the derived websocket port and `127.0.0.1:<METRICS_PORT>` only; a dial
+  to the host's non-loopback address is refused. No UI/3D/game surface exists,
+  so desktop/mobile screenshots are not applicable — the operator surfaces are
+  the text transcripts.
+- Zero-leak scan over the stage-4 diff: clean.
+
+### Defensive self-pentest (Stufe 3, own local process only)
+
+- **Tier 1 (exposure/authz):** only `GET /metrics` is served; every other
+  method/path gets 404 + close (M2). The metrics listener binds `127.0.0.1`
+  by default and refuses non-loopback dials (M3); a wider bind is the
+  documented `METRICS_BIND` operator decision. The loopback console cannot be
+  reached from a non-loopback peer (C3, existing Wave 4 test);
+  `quota`/`drain`/`history` add no transport and no role. The OSS server has
+  no account/RBAC layer, so IDOR/role-bypass reduces to the loopback
+  boundary; no new bypass was found.
+- **Tier 2 (privacy/storage):** metrics labels stay `reason` (two fixed
+  values) and `version` — no IDs, pair ids or IPs (M6). History is
+  memory-only, bounded by `HISTORY_CAPACITY`, erasable via eviction,
+  `history clear` and restart; hbbr has no upload path.
+- **Tier 3 (SAST/zero-leak):** clippy clean in changed hunks; no new
+  `unwrap()`/`expect()` outside tests; zero-leak scan clean.
+
+### Cross-family counter-audit
+
+Independent `subq-savant-1.4` audit (different model family than the
+builder), context-blind, given `src/relay_server.rs`, `docs/SPEC_WALL.md` and
+the integration tests, returned two confirmed defects and explicitly no
+further finding in metrics hardening, byte/tail accounting or end-reason
+classification:
+
+1. **Quota slot leak on pair-id reuse (accounting).** A second pair-up with a
+   client-chosen pair id overwrote the live pair's `SESSIONS` entry; when the
+   first pair ended, the ownership check skipped `release_pair_ids`, so its
+   per-ID slots stayed charged until restart. A live cap then read as
+   permanently full for those IDs.
+2. **Unescaped pair ids on operator surfaces (injection).** `sessions` and
+   `history` printed `RequestRelay.uuid` raw, and four pair-up/denial log
+   lines did the same; a crafted pair id containing newline/control
+   characters could forge console reply lines and log lines. Announced IDs
+   were already escaped via `display_id`.
+
+Both are classified **local_patch** — no architectural ripple, no AI-slop, no
+rollback trigger — and fixed on this branch with regression tests:
+
+- `finish_pair` owns the single teardown path: the ended pair always releases
+  the slots it took (from the stored entry's own IDs while it still owns the
+  entry, otherwise from the IDs it announced at admission), while the
+  replacement entry and its history stay untouched.
+- Pair ids are escaped with `display_id` in the `sessions`/`history` replies
+  and in the pair-up/denial log lines; `kill` still matches the raw id.
+
+Residual (accepted, documented): a pair whose entry was replaced by the same
+pair id is not visible in `sessions`, is undercounted by the
+`sessions_active` gauge, and its history entry is skipped by the
+ownership-checked teardown. Quota accounting is no longer affected; a
+pair-id-collision policy stays a later hook.
+
+### Stage-4 verdict
+
+**PASS** for Stage 5 (PR readiness): full suite green, E2E/pentest/Tier-1–3
+checks pass, cross-family findings fixed and regression-tested. The release
+tag `1.1.17` and the upstream PR sync (#758/#764/#765) remain `waiting_go`.

@@ -40,13 +40,14 @@ its reason to exist.
 ## 2. Honest product state (validated 2026-12-10)
 
 - **What carries:** hbbs/hbbr run upstream-compatible, `cargo test --locked
-  --all-features` is green at 68/68 (52 unit + 16 real-binary integration
+  --all-features` is green at 71/71 (54 unit + 17 real-binary integration
   tests), clippy clean in changed hunks, zero-leak gates green. The relay has
   a live view (`sessions`), per-session control (`kill`), a per-ID quota, a
   drain mode, a bounded session history and a loopback `GET /metrics`
   endpoint on the loopback console — the four Wave 5 guardrails are
-  implemented and verified on the stage-3 branch (see
-  `docs/ACCEPTANCE_TESTS.md`).
+  implemented and verified, and the stage-4 cross-audit hardened quota slot
+  release on pair-id reuse plus pair-id escaping on the console and log
+  lines (see `docs/ACCEPTANCE_TESTS.md`).
 - **Where it is still short:** the release tag `1.1.17` and the upstream PR
   sync (#758/#764/#765) remain `waiting_go`; the Tier 3 hooks (per-IP quota
   key, waiting-leg cap, history file sink, hbbs metrics, persistent history)
@@ -77,12 +78,14 @@ its reason to exist.
   bounded session history (`HISTORY_CAPACITY`, console `history`) and the
   loopback `GET /metrics` endpoint (`METRICS_PORT`/`METRICS_BIND`), with the
   relay end contract (`closed`/`killed`/`error`) and final-byte accounting.
-  Implemented as serial slices on the stage-3 branch; merge, tag and upstream
-  sync stay `waiting_go`.
+  Implemented as serial slices on the stage-3 branch; the stage-4
+  cross-audit fixed quota slot release on pair-id reuse and escaped pair ids
+  on the console/log surfaces. Merge, tag and upstream sync stay
+  `waiting_go`.
 
 ---
 
-## 4. Wave 5 scope — operator guardrails & observability (build wave implemented)
+## 4. Wave 5 scope — operator guardrails & observability (build wave implemented, stage-4 hardened)
 
 Stage-1 blueprint wave (zero product code), sharpened by the Stage-2
 cross-family gap veto (different model family, hostile enterprise lens), then

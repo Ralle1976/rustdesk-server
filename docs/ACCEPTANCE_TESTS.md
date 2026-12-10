@@ -38,6 +38,7 @@ metrics, while denial `warn` lines are rate-limited per pair id (SPEC_WALL
 | Q10 | Two concurrent pair-ups announcing the same ID, cap `MAX_SESSIONS_PER_ID=1` (unit test drives the gate critical section) | at most one admission; `ACTIVE_PER_ID[id]` never exceeds `1` |
 | Q11 | `quota 1` while a client holds 3 live pairs, then `quota` | all 3 keep relaying; the ranking lists the ID above cap; a 4th pair attempt is denied |
 | Q12 | `MAX_SESSIONS_PER_ID=abc` or `70000` in the environment | start-up falls back to default `0` with one `warn`; relay behaves unlimited (see R5) |
+| Q13 | A pair ends after a later pair with the same client-chosen pair id replaced its `SESSIONS` entry | the ended pair still releases the slots it took; the replacement entry and its history stay untouched; after the replacement ends, `quota` no longer lists either ID (stage-4 fix) |
 
 ## D — drain mode
 
@@ -92,6 +93,7 @@ metrics, while denial `warn` lines are rate-limited per pair id (SPEC_WALL
 | C3 | Non-loopback peer sends `drain on` / `quota 5` / `history` | no console answer (same denial the `sessions` console test proves) |
 | C4 | Console stays responsive under load | commands answer while relay traffic ticks run (snapshot discipline of the existing `sessions` command preserved) |
 | C5 | Invalid args on the new commands (`quota abc`, `drain banana`, `history abc`) | each answers the current state — the fork's definite-answer convention, deliberately deviating from the silent upstream setters (`tb abc`), documented in SPEC_WALL §2.3 |
+| C6 | A pair id contains newline/control characters | `sessions` and `history` escape it (`\x..`), so no forged reply lines appear; the pair-up/denial log lines carry the escaped id (stage-4 fix) |
 
 ## R — restart & environment
 
@@ -193,3 +195,34 @@ Per-slice evidence (check id → where it is asserted):
 No maturity update is implied by this record beyond "the four Wave 5 features
 are implemented and verified on the stage-3 branch"; the release tag and the
 upstream PR sync remain `waiting_go`.
+
+## Verification record — Wave 5 stage-4 cross-audit
+
+Run on `fleet/job-mxhh202r-ce4285` on 2026-12-10, from the repository root,
+building on the stage-3 tree (`7706cf9`). Nothing was merged, tagged or
+deployed by this stage.
+
+| Command | Observed result |
+|---|---|
+| `cargo test --locked --all-features` (stage-3 baseline) | 68 passed, 0 failed |
+| `cargo test --locked --all-features` (after the stage-4 fixes) | **71 passed, 0 failed**: 18 lib, 36 hbbr unit (2 new), 17 real-binary integration (1 new) |
+| `cargo clippy --locked --all-features --all-targets` | exits clean; the only `relay_server.rs` findings are the two pre-existing upstream warnings outside the changed hunks |
+| E2E smoke (real hbbr, loopback console + scrape) | console answers `h`/`quota`/`quota abc`/`drain`/`drain on|off`; scrape is 200 with format 0.0.4, final LF and `rustdesk_build_info{version="1.1.17"}`; `POST /metrics` and `GET /nope` answer 404; listeners are the relay port, the derived websocket port and `127.0.0.1:<METRICS_PORT>`; a non-loopback metrics dial is refused |
+| Zero-leak scan of the stage-4 diff | clean: no secrets, no absolute local paths, no private IPs/hostnames, no AI artifacts |
+
+Stage-4 evidence (check id → where it is asserted):
+
+- Q13 — `relay_server::tests::reused_pair_id_still_releases_its_quota_slots`
+  and `relay_quota_console::reused_pair_id_releases_quota_slots` (real
+  binary: two live pairs share one pair id, both end, the ranking clears)
+- C6 — `relay_server::tests::console_views_escape_control_characters_in_pair_ids`
+  (`sessions` and `history`); the four escaped log sites use the same tested
+  `display_id` helper
+- Q1–Q12, D1–D9, M1–M10, H1–H9, C1–C5, R1–R6 — unchanged from the stage-3
+  record above and still green in the full suite
+
+Honest notes: the independent audit was run twice because the first pass
+exhausted its answer budget after the accounting finding; the narrowed second
+pass confirmed the injection finding and reported no further defect. The
+desktop/mobile visual check is not applicable — this repository has no UI,
+3D or game surface; the operator surfaces are the text transcripts above.

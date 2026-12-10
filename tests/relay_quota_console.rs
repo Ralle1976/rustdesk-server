@@ -155,3 +155,56 @@ async fn run_lowering() {
         "hbbr died during the quota-lowering flow"
     );
 }
+
+#[test]
+fn reused_pair_id_releases_quota_slots() {
+    hbb_common::tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run_reused_pair_id());
+}
+
+async fn run_reused_pair_id() {
+    let mut relay = common::start_hbbr_env(&[
+        ("MAX_SESSIONS_PER_ID", "2"),
+        ("HISTORY_CAPACITY", "0"),
+        ("METRICS_PORT", "0"),
+    ])
+    .await;
+    let port = relay.addr.port();
+    let uuid = "quota-reuse";
+
+    // Two live pairs share one client-chosen pair id: the second replaces the
+    // first's registry entry while the first keeps relaying. The quota count
+    // reaching 2 proves both admissions happened.
+    let (ws1, tcp1) = common::pair(&relay, uuid, "reuse-id-a", "reuse-id-b").await;
+    let ws2 = common::park_leg(&relay, uuid, "reuse-id-a").await;
+    let tcp2 = common::tcp_leg(&relay, uuid, "reuse-id-b").await;
+    let listed = common::wait_for_console(port, "quota", "reuse-id-a: 2").await;
+    assert!(
+        listed.contains("reuse-id-b: 2"),
+        "the second pair was not admitted: {listed}"
+    );
+
+    // Both pairs end; each releases the slots it took, including the pair
+    // whose entry was replaced (Q13).
+    drop(ws1);
+    drop(tcp1);
+    drop(ws2);
+    drop(tcp2);
+    let out = common::wait_for_console_gone(port, "quota", "reuse-id-a").await;
+    assert!(
+        !out.contains("reuse-id-a") && !out.contains("reuse-id-b"),
+        "an ended pair leaked its quota slots after pair-id reuse: {out}"
+    );
+
+    // A leaked slot would read as a permanent over-cap state: a fresh pair
+    // announcing the same IDs must be admitted again.
+    let (_ws3, _tcp3) = common::pair(&relay, "quota-reuse-2", "reuse-id-a", "reuse-id-b").await;
+
+    assert!(
+        relay.child.try_wait().unwrap().is_none(),
+        "hbbr died during the pair-id reuse flow"
+    );
+}

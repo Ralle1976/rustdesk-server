@@ -35,6 +35,9 @@ operator experience. (A future web console, if ever built, must re-pass the
 - **Line formats:** stable column order, space-separated, consistent decimal
   formatting (`{:.2}MB`, `{kb/s}kb/s` as today). The `history` line is a
   strict superset of the `sessions` line so an operator learns one shape.
+- **Escaping:** client-chosen text (announced IDs and pair ids) is opaque and
+  escaped (`\x..` for control characters, `\\` for backslash) before it
+  reaches a reply line; a crafted id must never forge an extra line.
 - **Numbers:** plain ASCII digits, SI-friendly suffixes as in the existing
   commands (no locale formatting).
 - **Errors:** one `warn` log line per denied action; console replies stay
@@ -66,6 +69,8 @@ operator experience. (A future web console, if ever built, must re-pass the
   Denial warns are rate-limited per pair id while the denying state
   persists, so retry storms stay bounded.
 - No secrets, no key material, no absolute local paths in log lines.
+- Client-chosen pair ids are escaped like console reply text before they
+  reach a log line, so a crafted id cannot forge log entries.
 - Address lines use the same `<ip>:<port>` shape the console already prints.
 
 ## Layout & elevation (applies to the text surfaces)
