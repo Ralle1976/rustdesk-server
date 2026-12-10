@@ -104,8 +104,92 @@ metrics, while denial `warn` lines are rate-limited per pair id (SPEC_WALL
 | R5 | Invalid env values (`MAX_SESSIONS_PER_ID=abc`, `HISTORY_CAPACITY=-3`, `METRICS_PORT=banana`) | start-up falls back to the documented default with one `warn`; relay unaffected |
 | R6 | `METRICS_PORT=0` while `METRICS_BIND` is set | metrics disabled; the bind value is irrelevant |
 
-## Verification record (build wave fills this in)
+## Verification record — Wave 5 build wave
 
-Per slice: commands run, pass/fail counts, clippy verdict, zero-leak verdict,
-integration test names — appended here, honestly, before any maturity update
-in the fleet roadmap.
+Run on the stage-3 branch (`fleet/job-mxhfmqxd-cdc1ea`) on 2026-12-10, from the
+repository root. Nothing was merged, tagged or deployed by this stage.
+
+| Command | Observed result |
+|---|---|
+| `cargo test --locked --all-features` | **68 passed, 0 failed**: 18 lib, 34 hbbr unit (13 new), 16 real-binary integration (5 new) |
+| `cargo clippy --locked --all-features --all-targets` | no findings in the changed hunks; the two remaining `relay_server.rs` findings (websocket handshake callback error size, websocket `recv` error construction) and the `rendezvous_server.rs` / `tests/protobuf_recursion.rs` warnings are pre-existing upstream code outside this slice |
+| Zero-leak scan of the slice diff | clean: no secrets, no absolute local paths, no private IPs/hostnames, no AI artifacts; tests use RFC 5737 documentation addresses and loopback |
+| Diff scope | semantic only — `src/relay_server.rs`, four new integration tests, the shared test harness, and the docs; no formatting-only changes |
+
+Per-slice evidence (check id → where it is asserted):
+
+### Quota (Q1–Q12)
+
+- Q1/Q2/Q3/Q4/Q7 — `relay_quota_console::quota_console_gates_pair_ups_per_announced_id`
+- Q5/Q6 — `quota_command_answers_query_setter_and_invalid_arguments`
+- Q8 — `quota_gate_refuses_invalid_and_over_bound_ids`
+- Q9 — `drain_gate_refuses_before_the_quota_gate`
+- Q10 — `concurrent_pair_ups_cannot_exceed_the_cap`
+- Q11 — `relay_quota_console::lowering_the_quota_never_cuts_live_sessions`
+- Q12/R5 — `invalid_env_values_fall_back_with_the_documented_default`
+
+### Drain (D1–D9)
+
+- D1/D2/D3/D4/D5/D6/D7/D9 —
+  `relay_drain_console::drain_mode_gates_new_legs_and_keeps_live_sessions`:
+  console states and invalid arguments, live-session relay during drain,
+  park-time refusal of fresh legs, pair-up refusal of a leg parked before
+  drain, `denied_total{reason="drain"} == 5` after three retries plus the two
+  other denials, exactly one warn line for the retry storm, recovery after
+  `drain off`.
+- D8/R1 — process-local by construction (start-up flag, no persistence); the
+  integration test asserts a fresh process starts at `DRAINING: off`.
+
+### Metrics (M1–M10)
+
+- M1/M2/M5/M5b/M6/M7 — `relay_metrics_endpoint::metrics_endpoint_serves_loopback_scrapes_and_counts_relay_traffic`
+  (exposition, 200/404, per-tick bytes, final tail `bytes_total == 98304`
+  exactly once, history gauge after teardown)
+- M3 — same test: a dial to the host's non-loopback address is refused
+- M4 — same test: `METRICS_PORT=0` disables the listener and the log states it
+- M8 — same test: a silent connection is closed by the read deadline and the
+  listener keeps serving
+- M9 — same test: an occupied metrics port leaves the relay serving with one
+  warn
+- M10 — same test: eight held connections occupy the limit, a ninth to
+  twelfth are closed without a response
+- Exposition/label discipline — `metrics_exposition_is_complete_and_label_disciplined`,
+  `only_get_metrics_is_served`
+
+### History (H1–H9)
+
+- H1/H2/H3/H4/H5/H6/H8 —
+  `relay_history_console::history_records_finished_sessions_with_end_reason_and_traffic`:
+  `closed` with `0.06MB` for a sub-tick session, `killed` via console,
+  capacity-2 eviction and order, `history 1`, invalid argument, `clear`, one
+  recorded entry with `HISTORY_CAPACITY=0` asserted at the registry level, and
+  an abrupt websocket drop classified as `error`.
+- H7 — same test: a quota-denied pair leaves no history entry.
+- H9 — `history_clear_is_safe_while_sessions_finish` (concurrent appends and
+  `clear` on the registry; no panic, ring stays within capacity).
+
+### Restart & environment (R2–R6)
+
+- R2/R3/R4 — start-up-only configuration and in-memory state by construction;
+  the integration tests assert the fresh-process defaults (`cap` from env,
+  empty history, counters at `0`).
+- R5 — `invalid_env_values_fall_back_with_the_documented_default`
+- R6 — `METRICS_PORT=0` short-circuits before `METRICS_BIND` in
+  `start_metrics_listener`; covered by the M4 integration check.
+
+### Implementation notes (honest)
+
+- The quota-key normalization (§2.2) refuses empty and over-bound announced
+  IDs unconditionally. Existing test legs that paired with an empty
+  `RequestRelay.id` now announce an ID like real clients do.
+- A websocket leg dropped without a close frame is a transport failure and is
+  classified `error` (H8); `closed` requires an orderly close on both legs,
+  which the history test drives with a close frame plus TCP FIN.
+- The test harness now reserves port neighborhoods through a cross-process
+  lock and state file: the relay listeners set `SO_REUSEPORT` on Unix, so two
+  test relays could otherwise share a port and answer the same console from
+  different processes.
+
+No maturity update is implied by this record beyond "the four Wave 5 features
+are implemented and verified on the stage-3 branch"; the release tag and the
+upstream PR sync remain `waiting_go`.

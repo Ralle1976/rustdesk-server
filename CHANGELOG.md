@@ -48,6 +48,35 @@ documented here, newest first.
 
 ### Added
 
+- hbbr: a per-ID relay quota (`MAX_SESSIONS_PER_ID`, off by default) that caps
+  concurrent relay pairs per announced client ID at pair-up. A refused pair is
+  counted per reason and closed on both legs. The console `quota` (`q`)
+  command reports the cap and the top IDs by live pair count and changes the
+  cap at runtime; lowering it never cuts running sessions. Announced IDs are
+  opaque bounded text: an empty or over-512-byte ID refuses the pair instead
+  of being truncated or bucketed.
+- hbbr: drain mode (`drain`/`d`, process-local, reset on restart) that stops
+  new waiting legs and new pairs while live sessions keep relaying and `kill`
+  keeps working, so the relay can be patched without cutting sessions.
+- hbbr: a `history` (`hy`) command backed by a bounded in-memory ring
+  (`HISTORY_CAPACITY`, default 512, `0` disables) that keeps finished sessions
+  with pair id, both leg addresses, both announced IDs, duration, transferred
+  volume and a classified end reason (`closed`/`killed`/`error`). Entries use
+  the relay task's final transfer total, so sessions shorter than a usage tick
+  and the tail of longer ones are no longer lost.
+- hbbr: a read-only `GET /metrics` endpoint in Prometheus text format 0.0.4 on
+  a dedicated listener (`METRICS_PORT`, default 21120 on `127.0.0.1`,
+  `METRICS_BIND` to widen, `0` disables). It exposes session gauges, lifetime
+  counters, denials split by a `reason` label, relayed bytes and build info,
+  with no identity-bearing labels. The listener serves one request per
+  connection, closes on a 10s read deadline, caps the request head at 2 KiB,
+  allows eight concurrent connections, and a bind failure only disables
+  metrics.
+- Real-binary integration tests for the guardrails: quota gating and slot
+  release, lowering the cap under live sessions, drain gating and warn rate
+  limiting, history end-reason classification and capacity, and the metrics
+  endpoint's status codes, loopback-only binding, counter accounting and
+  connection limits.
 - Integration tests that run the real `hbbs` and `hbbr` binaries: explicit
   `RegisterPk` responses including storage-failure retry semantics, relay
   frame survival under malformed input, the session bound on paired relay
@@ -69,6 +98,10 @@ documented here, newest first.
 
 ### Changed
 
+- hbbr: a relay leg must announce a non-empty client ID of at most 512 bytes;
+  an empty or over-bound ID refuses the pair and closes both legs (counted as
+  a quota denial). Real clients always announce their ID, so the bound only
+  rejects malformed input instead of letting it become an accounting key.
 - `src/common.rs` is split into `common/{addr,args,keys,listen,updates}.rs`
   behind the existing `crate::common::*` re-exports; no behaviour change.
 - The integration tests share one port reservation helper that scans outside

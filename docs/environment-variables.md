@@ -90,6 +90,24 @@ separate aggregate cap.
 These may also be placed in `.env` using the uppercase spellings shown above
 (e.g. `SINGLE_BANDWIDTH=256`).
 
+### Relay guardrails (quota, history, metrics)
+
+These knobs are read once at start‑up; an invalid or out‑of‑range value falls
+back to the documented default with one `warn` line. They have no CLI flag and
+cannot be changed at runtime except where noted.
+
+| Variable | Default | Description |
+|---|---|---|
+| `MAX_SESSIONS_PER_ID` | `0` | Concurrent relay‑pair cap per announced client ID (`0..=65535`). `0` disables the quota gate and keeps upstream behaviour. The cap gates new pair‑ups only — lowering it never cuts live sessions. A pair leg that announces an empty or over‑512‑byte ID is refused (counted denial). |
+| `HISTORY_CAPACITY` | `512` | Number of finished sessions kept in the in‑memory history ring (`0..=65535`). `0` disables recording. The ring is memory‑only and resets on restart. |
+| `METRICS_PORT` | `21120` | Port of the read‑only metrics listener. `0` disables the listener regardless of `METRICS_BIND`. An unparseable or out‑of‑range value falls back to `21120`. |
+| `METRICS_BIND` | `127.0.0.1` | Bind address of the metrics listener. The default keeps it loopback‑only; widening it is an explicit operator decision — put a reverse proxy with authentication in front. An unparseable value falls back to loopback. |
+
+The metrics listener serves `GET /metrics` in Prometheus text format 0.0.4
+(`Content-Type: text/plain; version=0.0.4`). Every other method or path gets a
+`404`, one request per connection. If the port is already in use the relay
+keeps serving without metrics and logs one `warn`.
+
 ### Blocklists / blacklists (files, not env vars)
 
 `hbbr` reads two optional files from its working directory at start‑up:
@@ -131,6 +149,22 @@ reports sessions once they have finished, so `sessions` is the command for
 paired session is torn down on both legs, a leg that is still waiting is
 dropped. It answers `true` when the pair id was found and `false` otherwise,
 so an unknown id is not mistaken for a successful action.
+
+The Wave 5 guardrails follow the same "bare command queries, argument sets"
+grammar and always answer with the current state, including for invalid
+arguments:
+
+* `quota` (short `q`) — prints `cap: <n>` followed by the top 20 client IDs by
+  live pair count (`<id>: <n>`). `quota <n>` sets the cap live (`0..=65535`);
+  `0` disables it. Lowering the cap never terminates running sessions.
+* `drain` (short `d`) — prints `DRAINING: on` or `DRAINING: off`. `drain on`
+  stops new waiting legs and new pair‑ups while live sessions keep relaying;
+  `drain off` restores pairing. The flag is process‑local and resets on
+  restart.
+* `history` (short `hy`) — prints the last 20 finished sessions, newest first,
+  as `<uuid>: <a> <-> <b>, <n>s <x.xx>MB, <reason>, <id_a> <-> <id_b>` where
+  the reason is `closed`, `killed` or `error`. `history <n>` changes the row
+  count, `history clear` wipes the ring (`cleared`).
 
 Use the corresponding configured ports if you changed `PORT`.
 

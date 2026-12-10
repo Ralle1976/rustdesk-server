@@ -1,7 +1,7 @@
 use async_speed_limit::Limiter;
 use async_trait::async_trait;
 use hbb_common::{
-    allow_err, bail,
+    allow_err,
     bytes::{Bytes, BytesMut},
     futures_util::{sink::SinkExt, stream::StreamExt},
     log,
@@ -21,18 +21,20 @@ use hbb_common::{
 };
 use sodiumoxide::crypto::sign;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::prelude::*,
     io::Error,
-    net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     sync::Arc,
 };
 
 type Usage = (usize, usize, usize, usize);
 /// The address is kept so the console `sessions` view can list an unpaired leg
-/// before its counterpart arrives.
-type WaitingPeer = (Arc<()>, SocketAddr, Box<dyn StreamTrait>);
+/// before its counterpart arrives. The string is the client ID the leg
+/// announced (`RequestRelay.id`): the pair-up quota gate joins it with the
+/// pairing leg's ID (SPEC_WALL §2.2).
+type WaitingPeer = (Arc<()>, SocketAddr, Box<dyn StreamTrait>, String);
 
 /// A paired relay session as the console `sessions` view reports it: both leg
 /// addresses and the moment the pair opened. Traffic numbers stay in USAGE,
@@ -42,12 +44,59 @@ type WaitingPeer = (Arc<()>, SocketAddr, Box<dyn StreamTrait>);
 /// `cancel` lets the loopback console close the session without a restart. A
 /// sender clone stays in `make_pair_`, so `changed()` never reports a closed
 /// channel even when a reused pair id replaces the map entry.
+///
+/// `id_a` / `id_b` are the two announced client IDs stored at pair-up, so
+/// pair-down decrements exactly what pair-up incremented and appends exactly
+/// one history entry, even across pair-id reuse (SPEC_WALL §2.2).
 #[derive(Clone)]
 struct SessionInfo {
     start: std::time::Instant,
     a: SocketAddr,
     b: SocketAddr,
     cancel: watch::Sender<bool>,
+    id_a: String,
+    id_b: String,
+}
+
+/// How a relay session ended (SPEC_WALL §2.2 end contract). The loop must
+/// classify leg receive errors as `error`, not as a clean close.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EndReason {
+    Closed,
+    Killed,
+    Error,
+}
+
+impl EndReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            EndReason::Closed => "closed",
+            EndReason::Killed => "killed",
+            EndReason::Error => "error",
+        }
+    }
+}
+
+/// Final numbers and classified end reason a relay task hands to its teardown.
+/// `USAGE` alone would lose the tail (it is written only on ≥1s ticks), so the
+/// teardown takes these totals instead (SPEC_WALL §2.2).
+struct RelayEnd {
+    total_bits: u64,
+    elapsed_secs: u64,
+    reason: EndReason,
+}
+
+/// One finished session in the in-memory history ring (SPEC_WALL §2.1).
+#[derive(Clone)]
+struct HistoryEntry {
+    uuid: String,
+    a: SocketAddr,
+    b: SocketAddr,
+    id_a: String,
+    id_b: String,
+    elapsed_secs: u64,
+    total_bits: u64,
+    reason: EndReason,
 }
 
 /// The USAGE map is keyed by `<ip>:<port>` in exactly this format, so every
@@ -63,16 +112,61 @@ lazy_static::lazy_static! {
     static ref SESSIONS: RwLock<HashMap<String, SessionInfo>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
+    /// Live pair count per announced client ID; maintained at pair-up/pair-down
+    /// (SPEC_WALL §2.1).
+    static ref ACTIVE_PER_ID: RwLock<HashMap<String, usize>> = Default::default();
+    /// The last denial state each pair id was warned about, so a retry storm of
+    /// one pair id stays one log line until its denying state changes
+    /// (SPEC_WALL §3).
+    static ref DENIAL_WARNS: Mutex<HashMap<String, String>> = Default::default();
+    /// Finished sessions, newest first, capacity-capped by HISTORY_CAPACITY
+    /// (SPEC_WALL §2.1). Memory-only by design.
+    static ref HISTORY: RwLock<VecDeque<HistoryEntry>> = Default::default();
 }
 
+/// Default for the history ring; the stage-1 decision pinned it at 512.
+const DEFAULT_HISTORY_CAPACITY: usize = 512;
+/// Default metrics port; loopback-only unless METRICS_BIND says otherwise.
+const DEFAULT_METRICS_PORT: usize = 21120;
+/// Request line + headers a metrics connection may send (SPEC_WALL §2.4).
+const METRICS_HEAD_MAX: usize = 2 << 10;
+/// Concurrent metrics connections; excess are closed immediately.
+const METRICS_MAX_CONNECTIONS: usize = 8;
+/// Read deadline for one metrics connection (SPEC_WALL §2.4).
+const METRICS_READ_TIMEOUT_MS: u64 = 10_000;
+
+/// Concurrent-pair cap per announced client ID; `0` disables the quota gate
+/// and keeps pair-ups upstream-unchanged (SPEC_WALL §2.1).
+static MAX_SESSIONS_PER_ID: AtomicUsize = AtomicUsize::new(0);
+/// History ring capacity; `0` disables recording. Overwritten once at start-up
+/// from the environment (SPEC_WALL §2.1).
+static HISTORY_CAPACITY: AtomicUsize = AtomicUsize::new(DEFAULT_HISTORY_CAPACITY);
+/// Drain mode: while set, no new waiting legs and no new pairs (SPEC_WALL §2.2).
+static DRAINING: AtomicBool = AtomicBool::new(false);
+/// Lifetime pair-ups, for the metrics endpoint (SPEC_WALL §2.1/§2.4).
+static SESSIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Pair-ups the quota gate refused, for `denied_total{reason="quota"}`.
+static SESSIONS_DENIED_QUOTA: AtomicU64 = AtomicU64::new(0);
+/// Legs/pairs the drain gate refused, for `denied_total{reason="drain"}`.
+static SESSIONS_DENIED_DRAIN: AtomicU64 = AtomicU64::new(0);
+/// Lifetime relayed bits, fed from relay-task deltas plus the final total
+/// (SPEC_WALL §2.4) so a teardown can neither lose the tail nor double count.
+static RELAYED_BITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+// Only the relay request that opens a pair is a framed message of ours; pairing lifts this
+// for a leg that stays framed.
+const MAX_RELAY_REQUEST_LEN: usize = 128 << 10;
+/// An announced ID becomes a quota key only within this bound (SPEC_WALL §2.2
+/// normalization): never truncated, never routed to a sentinel bucket.
+const QUOTA_KEY_MAX_BYTES: usize = 512;
+/// Cap for the denial-warn fingerprint map, so unique pair ids in a hostile
+/// storm cannot grow it without bound. Clearing it only costs extra warn
+/// lines, never accounting correctness.
+const DENIAL_WARN_MAP_CAP: usize = 1024;
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
 static DOWNGRADE_START_CHECK: AtomicUsize = AtomicUsize::new(1_800_000); // in ms
 static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(32 * 1024 * 1024); // in bit/s
 static TOTAL_BANDWIDTH: AtomicUsize = AtomicUsize::new(1024 * 1024 * 1024); // in bit/s
 static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(128 * 1024 * 1024); // in bit/s
-// Only the relay request that opens a pair is a framed message of ours; pairing lifts this
-// for a leg that stays framed.
-const MAX_RELAY_REQUEST_LEN: usize = 128 << 10;
 // Fixed at the handshake, so it is sized for the session a websocket leg carries once paired.
 const WS_BUFFER_SIZE: usize = 64 << 10;
 // tungstenite's defaults, so lifting the bound restores the transport rather than widening it.
@@ -100,6 +194,14 @@ pub async fn start_with_bind(
     key: &str,
 ) -> ResultType<()> {
     let key = get_server_sk(key)?;
+    // The Wave 5 guardrail knobs are parsed once at start-up (SPEC_WALL §2.1):
+    // an io_loop restart must not reset a live console override.
+    MAX_SESSIONS_PER_ID.store(env_capacity("MAX_SESSIONS_PER_ID", 0), Ordering::SeqCst);
+    HISTORY_CAPACITY.store(
+        env_capacity("HISTORY_CAPACITY", DEFAULT_HISTORY_CAPACITY),
+        Ordering::SeqCst,
+    );
+    start_metrics_listener().await;
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -207,6 +309,354 @@ fn check_params() {
     )
 }
 
+/// Parses one bounded numeric env knob once at start-up (SPEC_WALL §2.1):
+/// unset keeps the default silently, an invalid or out-of-range value falls
+/// back to the documented default with exactly one warn line.
+fn env_capacity(name: &str, default: usize) -> usize {
+    match crate::common::get_arg_opt(name) {
+        None => default,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) if v <= 65535 => v,
+            _ => {
+                log::warn!("Invalid {name}={raw}, falling back to the default {default}");
+                default
+            }
+        },
+    }
+}
+
+/// Parses one IP-address env knob; an invalid value falls back to the
+/// documented default with exactly one warn line (SPEC_WALL §2.1).
+fn env_ip(name: &str, default: IpAddr) -> IpAddr {
+    match crate::common::get_arg_opt(name) {
+        None => default,
+        Some(raw) => match raw.parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                log::warn!("Invalid {name}={raw}, falling back to the default {default}");
+                default
+            }
+        },
+    }
+}
+
+/// Quota keys are attacker-chosen text (SPEC_WALL §3): opaque, bounded, never
+/// parsed, never truncated. An ID outside the bound refuses the pair instead
+/// of being truncated (collides distinct clients) or bucketed (quota bypass).
+fn valid_quota_key(id: &str) -> bool {
+    !id.is_empty() && id.len() <= QUOTA_KEY_MAX_BYTES
+}
+
+/// Escapes control characters and the escape character itself before an
+/// attacker-chosen ID is printed, so a client cannot forge extra reply lines
+/// or embed terminal control sequences (SPEC_WALL §3: never trusted).
+fn display_id(id: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(id.len());
+    for ch in id.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Why `admit_pair` refused a pair (SPEC_WALL §2.2 gate order: drain first).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DenyReason {
+    Drain,
+    Quota,
+}
+
+/// Result of the pair-up gate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Admission {
+    Admitted,
+    Denied(DenyReason),
+}
+
+/// Pair-up gate and admission accounting in one critical section (SPEC_WALL
+/// §2.2): the parked leg is already removed from `PEERS`, so a refused pair
+/// closes both legs when the caller drops them. Check and increment run under
+/// the same write guard, so a concurrent pair-up announcing the same ID cannot
+/// slip between them. No history is recorded for a refused pair.
+async fn admit_pair(pair_ids: &[String]) -> Admission {
+    let mut active = ACTIVE_PER_ID.write().await;
+    if DRAINING.load(Ordering::SeqCst) {
+        SESSIONS_DENIED_DRAIN.fetch_add(1, Ordering::SeqCst);
+        return Admission::Denied(DenyReason::Drain);
+    }
+    let cap = MAX_SESSIONS_PER_ID.load(Ordering::SeqCst);
+    let mut tracked: Vec<&str> = Vec::with_capacity(pair_ids.len());
+    for id in pair_ids {
+        if !valid_quota_key(id) || (cap > 0 && active.get(id).copied().unwrap_or(0) >= cap) {
+            SESSIONS_DENIED_QUOTA.fetch_add(1, Ordering::SeqCst);
+            return Admission::Denied(DenyReason::Quota);
+        }
+        // Both legs may announce the same ID: one slot, one increment (Q7).
+        if !tracked.contains(&id.as_str()) {
+            tracked.push(id.as_str());
+        }
+    }
+    for id in tracked {
+        *active.entry(id.to_owned()).or_insert(0) += 1;
+    }
+    SESSIONS_TOTAL.fetch_add(1, Ordering::SeqCst);
+    Admission::Admitted
+}
+
+/// One warn per pair id per denying state (SPEC_WALL §3): a retry storm of the
+/// same pair id must not flood the log. The fingerprint changes when the
+/// denying state changes, so a renewed denial warns again. Returns whether a
+/// warn is due (the caller writes the line).
+async fn warn_denial_once(pair: &str, fingerprint: &str) -> bool {
+    let mut warns = DENIAL_WARNS.lock().await;
+    if warns.len() >= DENIAL_WARN_MAP_CAP {
+        warns.clear();
+    }
+    if warns.get(pair) == Some(&fingerprint.to_owned()) {
+        return false;
+    }
+    warns.insert(pair.to_owned(), fingerprint.to_owned());
+    true
+}
+
+/// Releases the slots a pair-up took: each distinct stored announced ID drops
+/// exactly one count; a count reaching zero leaves the registry, so `quota`
+/// stops listing the ID (Q4).
+async fn release_pair_ids(ids: &[String]) {
+    let mut active = ACTIVE_PER_ID.write().await;
+    let mut released: Vec<&str> = Vec::new();
+    for id in ids {
+        if released.contains(&id.as_str()) {
+            continue;
+        }
+        released.push(id.as_str());
+        if let Some(count) = active.get_mut(id) {
+            if *count <= 1 {
+                active.remove(id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// The bare/setter console reply for `quota`: configured cap plus the top 20
+/// IDs by live pair count (SPEC_WALL §2.3).
+async fn quota_view(cap: usize) -> String {
+    use std::fmt::Write;
+    let mut res = format!("cap: {cap}\n");
+    let mut ranked: Vec<(String, usize)> = ACTIVE_PER_ID
+        .read()
+        .await
+        .iter()
+        .map(|(id, count)| (id.clone(), *count))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (id, count) in ranked.iter().take(20) {
+        let _ = writeln!(res, "{}: {count}", display_id(id));
+    }
+    res
+}
+
+/// Appends one finished session to the ring, newest first, evicting the oldest
+/// beyond the capacity (SPEC_WALL §2.1/§2.3).
+async fn record_history(entry: HistoryEntry) {
+    let capacity = HISTORY_CAPACITY.load(Ordering::SeqCst);
+    if capacity == 0 {
+        return;
+    }
+    let mut history = HISTORY.write().await;
+    history.push_front(entry);
+    while history.len() > capacity {
+        history.pop_back();
+    }
+}
+
+/// The `history [n]` reply: newest first, one line per entry, `n` capped by
+/// what the ring holds. The line is a superset of the `sessions` shape
+/// (DESIGN.md): `uuid: a <-> b, Ns X.XXMB, reason, id_a <-> id_b`.
+async fn history_view(limit: usize) -> String {
+    use std::fmt::Write;
+    let history = HISTORY.read().await;
+    let mut res = String::new();
+    for entry in history.iter().take(limit) {
+        let _ = writeln!(
+            res,
+            "{}: {} <-> {}, {}s {:.2}MB, {}, {} <-> {}",
+            entry.uuid,
+            entry.a,
+            entry.b,
+            entry.elapsed_secs,
+            entry.total_bits as f64 / 1024. / 1024. / 8.,
+            entry.reason.as_str(),
+            display_id(&entry.id_a),
+            display_id(&entry.id_b)
+        );
+    }
+    res
+}
+
+/// Starts the metrics listener described in SPEC_WALL §2.4. A bind failure is
+/// fail-soft: an auxiliary surface must never take the relay down.
+async fn start_metrics_listener() {
+    let port = env_capacity("METRICS_PORT", DEFAULT_METRICS_PORT);
+    if port == 0 {
+        log::info!("Metrics endpoint disabled (METRICS_PORT=0)");
+        return;
+    }
+    let bind = env_ip("METRICS_BIND", IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let addr = SocketAddr::new(bind, port as u16);
+    match TcpListener::bind(addr).await {
+        Ok(listener) => {
+            log::info!("Listening on tcp {} for metrics", addr);
+            tokio::spawn(metrics_loop(listener));
+        }
+        Err(err) => log::warn!(
+            "Metrics listener on {addr} failed: {err}; the relay keeps serving without it"
+        ),
+    }
+}
+
+async fn metrics_loop(listener: TcpListener) {
+    let permits = Arc::new(hbb_common::tokio::sync::Semaphore::new(
+        METRICS_MAX_CONNECTIONS,
+    ));
+    loop {
+        match listener.accept().await {
+            Ok((stream, _addr)) => match permits.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_metrics_connection(stream).await;
+                    });
+                }
+                // Excess connections are closed immediately (SPEC_WALL §2.4).
+                Err(_) => drop(stream),
+            },
+            Err(err) => {
+                log::warn!("Metrics listener accept failed: {err}");
+                sleep(0.1).await;
+            }
+        }
+    }
+}
+
+async fn handle_metrics_connection(mut stream: TcpStream) {
+    let Ok(Some(head)) = timeout(METRICS_READ_TIMEOUT_MS, read_metrics_head(&mut stream)).await else {
+        return;
+    };
+    let response = if metrics_request(&head) {
+        let body = build_metrics().await;
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body.as_bytes());
+        response
+    } else {
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    };
+    let _ = timeout(METRICS_READ_TIMEOUT_MS, stream.write_all(&response)).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Reads one request line plus headers, capped at `METRICS_HEAD_MAX` bytes.
+/// An incomplete head is closed by the caller's read deadline.
+async fn read_metrics_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 || buf.len() >= METRICS_HEAD_MAX {
+            return None;
+        }
+        let room = METRICS_HEAD_MAX - buf.len();
+        buf.extend_from_slice(&chunk[..n.min(room)]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
+            return Some(buf);
+        }
+    }
+}
+
+/// Only `GET /metrics` is served; every other method/path is a 404.
+fn metrics_request(head: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(head);
+    let mut parts = text.lines().next().unwrap_or_default().split_whitespace();
+    parts.next() == Some("GET") && parts.next() == Some("/metrics")
+}
+
+fn escape_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// One exposition block in text format 0.0.4: HELP/TYPE per metric, fixed
+/// declaration order, final LF, no timestamps and no identity-bearing labels
+/// (SPEC_WALL §2.4).
+async fn build_metrics() -> String {
+    use std::fmt::Write;
+    let sessions_active = SESSIONS.read().await.len();
+    let sessions_waiting = PEERS.lock().await.len();
+    let history_entries = HISTORY.read().await.len();
+    let sessions_total = SESSIONS_TOTAL.load(Ordering::SeqCst);
+    let denied_quota = SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst);
+    let denied_drain = SESSIONS_DENIED_DRAIN.load(Ordering::SeqCst);
+    let bytes_total = RELAYED_BITS_TOTAL.load(Ordering::SeqCst) / 8;
+    let drain_active = u8::from(DRAINING.load(Ordering::SeqCst));
+    let mut res = String::new();
+    let _ = writeln!(res, "# HELP rustdesk_relay_sessions_active Active relay sessions (paired legs).");
+    let _ = writeln!(res, "# TYPE rustdesk_relay_sessions_active gauge");
+    let _ = writeln!(res, "rustdesk_relay_sessions_active {sessions_active}");
+    let _ = writeln!(res, "# HELP rustdesk_relay_sessions_waiting Legs waiting for their counterpart.");
+    let _ = writeln!(res, "# TYPE rustdesk_relay_sessions_waiting gauge");
+    let _ = writeln!(res, "rustdesk_relay_sessions_waiting {sessions_waiting}");
+    let _ = writeln!(res, "# HELP rustdesk_relay_sessions_total Lifetime relay pair-ups.");
+    let _ = writeln!(res, "# TYPE rustdesk_relay_sessions_total counter");
+    let _ = writeln!(res, "rustdesk_relay_sessions_total {sessions_total}");
+    let _ = writeln!(res, "# HELP rustdesk_relay_sessions_denied_total Pair-up attempts refused by an operator guardrail, by reason.");
+    let _ = writeln!(res, "# TYPE rustdesk_relay_sessions_denied_total counter");
+    let _ = writeln!(
+        res,
+        "rustdesk_relay_sessions_denied_total{{reason=\"quota\"}} {denied_quota}"
+    );
+    let _ = writeln!(
+        res,
+        "rustdesk_relay_sessions_denied_total{{reason=\"drain\"}} {denied_drain}"
+    );
+    let _ = writeln!(res, "# HELP rustdesk_relay_bytes_total Lifetime relayed bytes.");
+    let _ = writeln!(res, "# TYPE rustdesk_relay_bytes_total counter");
+    let _ = writeln!(res, "rustdesk_relay_bytes_total {bytes_total}");
+    let _ = writeln!(res, "# HELP rustdesk_relay_history_entries Finished sessions in the history ring.");
+    let _ = writeln!(res, "# TYPE rustdesk_relay_history_entries gauge");
+    let _ = writeln!(res, "rustdesk_relay_history_entries {history_entries}");
+    let _ = writeln!(res, "# HELP rustdesk_relay_drain_active 1 while drain mode is on.");
+    let _ = writeln!(res, "# TYPE rustdesk_relay_drain_active gauge");
+    let _ = writeln!(res, "rustdesk_relay_drain_active {drain_active}");
+    let _ = writeln!(res, "# HELP rustdesk_build_info Build information.");
+    let _ = writeln!(res, "# TYPE rustdesk_build_info gauge");
+    let _ = writeln!(
+        res,
+        "rustdesk_build_info{{version=\"{}\"}} 1",
+        escape_label(crate::version::VERSION)
+    );
+    res
+}
+
 async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
     use std::fmt::Write;
 
@@ -214,8 +664,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
     let mut fds = cmd.trim().split(' ');
     match fds.next() {
         Some("h") => {
-            res = format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            res = [
                 "blacklist-add(ba) <ip>",
                 "blacklist-remove(br) <ip>",
                 "blacklist(b) <ip>",
@@ -229,8 +678,13 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 "single-bandwidth(sb) [value(Mb/s)]",
                 "usage(u)",
                 "sessions(s)",
-                "kill(k) <uuid>"
-            )
+                "kill(k) <uuid>",
+                "quota(q) [pairs-per-id]",
+                "drain(d) [on|off]",
+                "history(hy) [n|clear]",
+            ]
+            .join("\n")
+                + "\n"
         }
         Some("blacklist-add" | "ba") => {
             if let Some(ip) = fds.next() {
@@ -420,7 +874,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 .lock()
                 .await
                 .iter()
-                .map(|(uuid, (_, addr, _))| (uuid.clone(), *addr))
+                .map(|(uuid, (_, addr, _, _))| (uuid.clone(), *addr))
                 .collect();
             waiting.sort_by(|a, b| a.0.cmp(&b.0));
             for (uuid, addr) in waiting {
@@ -430,6 +884,53 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
         Some("kill" | "k") => {
             if let Some(uuid) = fds.next() {
                 res = kill_session(uuid).await;
+            }
+        }
+        Some("quota" | "q") => {
+            let cap = MAX_SESSIONS_PER_ID.load(Ordering::SeqCst);
+            match fds.next() {
+                None => res = quota_view(cap).await,
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n <= 65535 => {
+                        MAX_SESSIONS_PER_ID.store(n, Ordering::SeqCst);
+                        res = quota_view(n).await;
+                    }
+                    // Invalid or out of range answers the current state
+                    // unchanged (fork definite-answer convention, Q6).
+                    _ => res = quota_view(cap).await,
+                },
+            }
+        }
+        Some("drain" | "d") => {
+            match fds.next() {
+                Some("on") => DRAINING.store(true, Ordering::SeqCst),
+                Some("off") => DRAINING.store(false, Ordering::SeqCst),
+                // Anything else leaves the flag as it is and still answers the
+                // current state (fork definite-answer convention, D7).
+                _ => {}
+            }
+            res = format!(
+                "DRAINING: {}\n",
+                if DRAINING.load(Ordering::SeqCst) {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
+        }
+        Some("history" | "hy") => {
+            match fds.next() {
+                // `clear` is checked before the numeric parse (SPEC_WALL §2.3).
+                Some("clear") => {
+                    HISTORY.write().await.clear();
+                    res = "cleared\n".to_owned();
+                }
+                Some(n) => match n.parse::<usize>() {
+                    Ok(n) if n <= 65535 => res = history_view(n).await,
+                    // Non-numeric or out of range answers the bare query.
+                    _ => res = history_view(20).await,
+                },
+                None => res = history_view(20).await,
             }
         }
         _ => {}
@@ -590,8 +1091,35 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                 }
                 if !rf.uuid.is_empty() {
                     let mut peers = PEERS.lock().await;
-                    if let Some((_, waiting_addr, mut peer)) = peers.remove(&rf.uuid) {
+                    if let Some((_, waiting_addr, mut peer, waiting_id)) = peers.remove(&rf.uuid) {
                         drop(peers);
+                        // Gate and admission run before any registry work: a
+                        // refused pair closes both legs by dropping them, and
+                        // a live override of the cap gates new pair-ups only
+                        // (SPEC_WALL §2.2).
+                        match admit_pair(&[rf.id.clone(), waiting_id.clone()]).await {
+                            Admission::Admitted => {}
+                            Admission::Denied(reason) => {
+                                let fingerprint = match reason {
+                                    DenyReason::Drain => "drain".to_owned(),
+                                    DenyReason::Quota => format!(
+                                        "quota:{}:{}",
+                                        display_id(&rf.id),
+                                        MAX_SESSIONS_PER_ID.load(Ordering::SeqCst)
+                                    ),
+                                };
+                                if warn_denial_once(&rf.uuid, &fingerprint).await {
+                                    log::warn!(
+                                        "Refused pair {} from {}: {:?} gate",
+                                        rf.uuid,
+                                        addr,
+                                        reason
+                                    )
+                                }
+                                return;
+                            }
+                        }
+                        DENIAL_WARNS.lock().await.remove(&rf.uuid);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = usage_id(&addr);
                         let (cancel, mut cancel_rx) = watch::channel(false);
@@ -603,6 +1131,8 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                                 a: addr,
                                 b: waiting_addr,
                                 cancel: cancel.clone(),
+                                id_a: rf.id.clone(),
+                                id_b: waiting_id.clone(),
                             },
                         );
                         if !stream.is_ws() && !peer.is_ws() {
@@ -616,7 +1146,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             peer.set_max_packet_length(MAX_RELAY_SESSION_LEN);
                             stream.set_max_packet_length(MAX_RELAY_SESSION_LEN);
                         }
-                        if let Err(err) = relay(
+                        let end = relay(
                             addr,
                             &mut stream,
                             &mut peer,
@@ -624,29 +1154,71 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             id.clone(),
                             &mut cancel_rx,
                         )
-                        .await
-                        {
-                            log::info!("Relay of {} closed: {}", addr, err);
-                        } else {
-                            log::info!("Relay of {} closed", addr);
-                        }
+                        .await;
+                        log::info!(
+                            "Relay of {} closed: {} after {}s",
+                            addr,
+                            end.reason.as_str(),
+                            end.elapsed_secs
+                        );
                         // The session is over: it leaves the console `sessions`
                         // view together with its usage numbers. Only a stored
                         // entry that still names these two legs is ours — a
                         // reused client-chosen pair id must not have its
-                        // replacement deleted from under it.
-                        let mut sessions = SESSIONS.write().await;
-                        if sessions
-                            .get(&rf.uuid)
-                            .is_some_and(|stored| stored.a == addr && stored.b == waiting_addr)
-                        {
-                            sessions.remove(&rf.uuid);
+                        // replacement deleted or accounted for.
+                        let stored_ids = {
+                            let mut sessions = SESSIONS.write().await;
+                            match sessions
+                                .get(&rf.uuid)
+                                .filter(|stored| stored.a == addr && stored.b == waiting_addr)
+                                .map(|stored| (stored.id_a.clone(), stored.id_b.clone()))
+                            {
+                                Some(ids) => {
+                                    sessions.remove(&rf.uuid);
+                                    Some(ids)
+                                }
+                                None => None,
+                            }
+                        };
+                        if let Some((id_a, id_b)) = stored_ids {
+                            release_pair_ids(&[id_a.clone(), id_b.clone()]).await;
+                            record_history(HistoryEntry {
+                                uuid: rf.uuid.clone(),
+                                a: addr,
+                                b: waiting_addr,
+                                id_a,
+                                id_b,
+                                elapsed_secs: end.elapsed_secs,
+                                total_bits: end.total_bits,
+                                reason: end.reason,
+                            })
+                            .await;
                         }
                         USAGE.write().await.remove(&id);
                     } else {
+                        // Drain gate at park time (SPEC_WALL §2.2): a leg that
+                        // arrives while draining gets no waiting slot, counted
+                        // and warn-rate-limited. A leg parked before drain
+                        // started is not swept; a pairing attempt during drain
+                        // refuses it at the pair-up gate.
+                        if DRAINING.load(Ordering::SeqCst) {
+                            drop(peers);
+                            SESSIONS_DENIED_DRAIN.fetch_add(1, Ordering::SeqCst);
+                            if warn_denial_once(&rf.uuid, "drain").await {
+                                log::warn!(
+                                    "Refused waiting leg {} from {}: drain gate",
+                                    rf.uuid,
+                                    addr
+                                );
+                            }
+                            return;
+                        }
                         log::info!("New relay request {} from {}", rf.uuid, addr);
                         let generation = Arc::new(());
-                        peers.insert(rf.uuid.clone(), (generation.clone(), addr, Box::new(stream)));
+                        peers.insert(
+                            rf.uuid.clone(),
+                            (generation.clone(), addr, Box::new(stream), rf.id.clone()),
+                        );
                         drop(peers);
                         sleep(30.).await;
                         expire_waiter(&mut *PEERS.lock().await, &rf.uuid, &generation);
@@ -678,12 +1250,15 @@ async fn kill_session(uuid: &str) -> String {
 
 /// Removes a waiting connection only if it still owns the requested pair ID.
 fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation: &Arc<()>) {
-    if peers.get(id).map(|(current, _, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
+    if peers.get(id).map(|(current, _, _, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
         peers.remove(id);
     }
 }
 
-/// Forwards traffic in both directions while enforcing relay limits and timeouts.
+/// Forwards traffic in both directions while enforcing relay limits and
+/// timeouts, and reports its final transfer total, duration and a classified
+/// end reason (SPEC_WALL §2.2). `RELAYED_BITS_TOTAL` grows with per-tick deltas plus
+/// the final remainder, never from cumulative `USAGE` rows.
 async fn relay(
     addr: SocketAddr,
     stream: &mut impl StreamTrait,
@@ -691,7 +1266,8 @@ async fn relay(
     total_limiter: Limiter,
     id: String,
     cancel: &mut watch::Receiver<bool>,
-) -> ResultType<()> {
+) -> RelayEnd {
+    let started = std::time::Instant::now();
     let ip = addr.ip().to_string();
     // The dual-stack listener reports an IPv4 client as ::ffff:a.b.c.d; lists may hold either form.
     let unmapped = hbb_common::try_into_v4(addr).ip().to_string();
@@ -701,6 +1277,7 @@ async fn relay(
     let mut total = 0;
     let mut total_s = 0;
     let mut highest_s = 0;
+    let mut accounted = 0u64;
     let mut downgrade: bool = false;
     let mut blacked: bool = false;
     let sb = SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64;
@@ -710,54 +1287,83 @@ async fn relay(
         (sb * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100. / 1000.) as usize; // in bit/ms
     let mut timer = interval(Duration::from_secs(3));
     let mut last_recv_time = std::time::Instant::now();
+    let reason;
     loop {
         tokio::select! {
             res = peer.recv() => {
-                if let Some(Ok(bytes)) = res {
-                    last_recv_time = std::time::Instant::now();
-                    let nb = bytes.len() * 8;
-                    if blacked || downgrade {
-                        blacklist_limiter.consume(nb).await;
-                    } else {
-                        limiter.consume(nb).await;
+                match res {
+                    Some(Ok(bytes)) => {
+                        last_recv_time = std::time::Instant::now();
+                        let nb = bytes.len() * 8;
+                        if blacked || downgrade {
+                            blacklist_limiter.consume(nb).await;
+                        } else {
+                            limiter.consume(nb).await;
+                        }
+                        total_limiter.consume(nb).await;
+                        total += nb;
+                        total_s += nb;
+                        if !bytes.is_empty() {
+                            let sent = timeout(30_000, stream.send_raw(bytes.into())).await;
+                            if !matches!(sent, Ok(Ok(()))) {
+                                reason = EndReason::Error;
+                                break;
+                            }
+                        }
                     }
-                    total_limiter.consume(nb).await;
-                    total += nb;
-                    total_s += nb;
-                    if !bytes.is_empty() {
-                        timeout(30_000, stream.send_raw(bytes.into())).await??;
+                    // A leg receive error is a transport failure, not a clean
+                    // close (SPEC_WALL §2.2: the loop must classify them).
+                    Some(Err(_)) => {
+                        reason = EndReason::Error;
+                        break;
                     }
-                } else {
-                    break;
+                    None => {
+                        reason = EndReason::Closed;
+                        break;
+                    }
                 }
             },
             res = stream.recv() => {
-                if let Some(Ok(bytes)) = res {
-                    last_recv_time = std::time::Instant::now();
-                    let nb = bytes.len() * 8;
-                    if blacked || downgrade {
-                        blacklist_limiter.consume(nb).await;
-                    } else {
-                        limiter.consume(nb).await;
+                match res {
+                    Some(Ok(bytes)) => {
+                        last_recv_time = std::time::Instant::now();
+                        let nb = bytes.len() * 8;
+                        if blacked || downgrade {
+                            blacklist_limiter.consume(nb).await;
+                        } else {
+                            limiter.consume(nb).await;
+                        }
+                        total_limiter.consume(nb).await;
+                        total += nb;
+                        total_s += nb;
+                        if !bytes.is_empty() {
+                            let sent = timeout(30_000, peer.send_raw(bytes.into())).await;
+                            if !matches!(sent, Ok(Ok(()))) {
+                                reason = EndReason::Error;
+                                break;
+                            }
+                        }
                     }
-                    total_limiter.consume(nb).await;
-                    total += nb;
-                    total_s += nb;
-                    if !bytes.is_empty() {
-                        timeout(30_000, peer.send_raw(bytes.into())).await??;
+                    Some(Err(_)) => {
+                        reason = EndReason::Error;
+                        break;
                     }
-                } else {
-                    break;
+                    None => {
+                        reason = EndReason::Closed;
+                        break;
+                    }
                 }
             },
             _ = timer.tick() => {
                 if last_recv_time.elapsed().as_secs() > 30 {
-                    bail!("Timeout");
+                    reason = EndReason::Error;
+                    break;
                 }
             },
             _ = cancel.changed() => {
                 if *cancel.borrow() {
-                    bail!("Killed from console");
+                    reason = EndReason::Killed;
+                    break;
                 }
             }
         }
@@ -766,6 +1372,7 @@ async fn relay(
         if n >= 1_000 {
             if listed(&*BLOCKLIST.read().await) {
                 log::info!("{} blocked", ip);
+                reason = EndReason::Killed;
                 break;
             }
             blacked = listed(&*BLACKLIST.read().await);
@@ -780,6 +1387,11 @@ async fn relay(
                 (elapsed as _, total as _, highest_s as _, speed as _),
             );
             total_s = 0;
+            let total_now = total as u64;
+            if total_now > accounted {
+                RELAYED_BITS_TOTAL.fetch_add(total_now - accounted, Ordering::SeqCst);
+                accounted = total_now;
+            }
             if elapsed > DOWNGRADE_START_CHECK.load(Ordering::SeqCst)
                 && !downgrade
                 && total > elapsed * downgrade_threshold
@@ -794,7 +1406,13 @@ async fn relay(
             }
         }
     }
-    Ok(())
+    let total_bits = total as u64;
+    RELAYED_BITS_TOTAL.fetch_add(total_bits.saturating_sub(accounted), Ordering::SeqCst);
+    RelayEnd {
+        total_bits,
+        elapsed_secs: started.elapsed().as_secs(),
+        reason,
+    }
 }
 
 #[cfg(test)]
@@ -837,13 +1455,16 @@ mod tests {
             blocked: !from_peer,
         });
         let (_cancel_tx, mut cancel_rx) = watch::channel(false);
-        let result = timeout(35_000, relay(
+        let end = timeout(35_000, relay(
             "127.0.0.1:1".parse().unwrap(), &mut stream, &mut peer,
             Limiter::new(1_000_000.), "blocked-send-test".to_owned(),
             &mut cancel_rx,
         )).await.expect("a blocked relay write must finish within its deadline");
-        let error = result.expect_err("the blocked write must fail");
-        assert!(error.downcast_ref::<tokio::time::error::Elapsed>().is_some());
+        assert_eq!(
+            end.reason,
+            EndReason::Error,
+            "a blocked write must be classified as an error"
+        );
     }
 
     /// Checks that stalled writes time out in either relay direction.
@@ -885,8 +1506,9 @@ mod tests {
             .await;
             BLOCKLIST.write().await.remove(entry);
             assert!(
-                matches!((cut_off, &result), (true, Ok(Ok(()))) | (false, Err(_))),
-                "client {client}, blocklist entry {entry}: {result:?}"
+                matches!((cut_off, &result), (true, Ok(end)) if end.reason == EndReason::Killed)
+                    || matches!((cut_off, &result), (false, Err(_))),
+                "client {client}, blocklist entry {entry}: blocklist cut must classify as killed"
             );
         }
     }
@@ -933,6 +1555,8 @@ mod tests {
                 a,
                 b,
                 cancel: watch::channel(false).0,
+                id_a: "active-id-a".to_owned(),
+                id_b: "active-id-b".to_owned(),
             },
         );
         USAGE.write()
@@ -947,6 +1571,7 @@ mod tests {
                     data: None,
                     blocked: false,
                 }) as Box<dyn StreamTrait>,
+                "waiting-id".to_owned(),
             ),
         );
         SESSIONS.write().await.insert(
@@ -956,6 +1581,8 @@ mod tests {
                 a: "192.0.2.13:1".parse().unwrap(),
                 b: "192.0.2.14:1".parse().unwrap(),
                 cancel: watch::channel(false).0,
+                id_a: String::new(),
+                id_b: String::new(),
             },
         );
 
@@ -1002,6 +1629,8 @@ mod tests {
                 a,
                 b,
                 cancel: watch::channel(false).0,
+                id_a: "ipv6-id-a".to_owned(),
+                id_b: "ipv6-id-b".to_owned(),
             },
         );
         USAGE.write()
@@ -1042,6 +1671,8 @@ mod tests {
                 a,
                 b,
                 cancel,
+                id_a: "kill-id-a".to_owned(),
+                id_b: "kill-id-b".to_owned(),
             },
         );
 
@@ -1066,6 +1697,7 @@ mod tests {
                     data: None,
                     blocked: false,
                 }) as Box<dyn StreamTrait>,
+                "kill-waiting-id".to_owned(),
             ),
         );
         assert_eq!(check_cmd("k kill-waiting", Limiter::new(1.)).await, "true\n");
@@ -1078,6 +1710,295 @@ mod tests {
             check_cmd("kill kill-unknown", Limiter::new(1.)).await,
             "false\n"
         );
+    }
+
+    // Serializes tests that mutate process-wide guardrail state, so parallel
+    // unit tests stay deterministic.
+    lazy_static::lazy_static! {
+        static ref GUARDRAIL_TEST_LOCK: tokio::sync::Mutex<()> = Default::default();
+    }
+
+    fn history_entry(uuid: &str, id_a: &str, id_b: &str) -> HistoryEntry {
+        HistoryEntry {
+            uuid: uuid.to_owned(),
+            a: "192.0.2.30:1000".parse().unwrap(),
+            b: "192.0.2.31:1001".parse().unwrap(),
+            id_a: id_a.to_owned(),
+            id_b: id_b.to_owned(),
+            elapsed_secs: 7,
+            total_bits: 8 * 1024 * 1024,
+            reason: EndReason::Closed,
+        }
+    }
+
+    #[tokio::test]
+    async fn help_lists_the_guardrail_commands() {
+        let out = check_cmd("h", Limiter::new(1.)).await;
+        for line in ["quota(q)", "drain(d)", "history(hy)"] {
+            assert!(out.contains(line), "help misses {line}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_command_answers_query_setter_and_invalid_arguments() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
+        assert_eq!(check_cmd("quota", Limiter::new(1.)).await, "cap: 0\n");
+        assert_eq!(check_cmd("q 2", Limiter::new(1.)).await, "cap: 2\n");
+        assert_eq!(check_cmd("quota abc", Limiter::new(1.)).await, "cap: 2\n");
+        assert_eq!(check_cmd("quota 70000", Limiter::new(1.)).await, "cap: 2\n");
+        ACTIVE_PER_ID.write().await.insert("rank-me".to_owned(), 2);
+        let out = check_cmd("quota", Limiter::new(1.)).await;
+        assert!(out.contains("rank-me: 2\n"), "ranking missing: {out}");
+        ACTIVE_PER_ID.write().await.remove("rank-me");
+        assert_eq!(check_cmd("quota 0", Limiter::new(1.)).await, "cap: 0\n");
+    }
+
+    #[tokio::test]
+    async fn quota_gate_refuses_invalid_and_over_bound_ids() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
+        let before = SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst);
+        assert_eq!(
+            admit_pair(&[String::new()]).await,
+            Admission::Denied(DenyReason::Quota)
+        );
+        let over = "x".repeat(QUOTA_KEY_MAX_BYTES + 1);
+        assert_eq!(
+            admit_pair(std::slice::from_ref(&over)).await,
+            Admission::Denied(DenyReason::Quota)
+        );
+        assert!(SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst) >= before + 2);
+        let active = ACTIVE_PER_ID.read().await;
+        assert!(!active.contains_key(""), "an empty ID became a quota key");
+        assert!(!active.contains_key(&over), "an over-bound ID became a quota key");
+    }
+
+    #[tokio::test]
+    async fn quota_gate_counts_a_shared_announced_id_once() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        MAX_SESSIONS_PER_ID.store(1, Ordering::SeqCst);
+        let id = "shared-quota-id";
+        assert_eq!(
+            admit_pair(&[id.to_owned(), id.to_owned()]).await,
+            Admission::Admitted
+        );
+        assert_eq!(ACTIVE_PER_ID.read().await.get(id), Some(&1));
+        assert_eq!(
+            admit_pair(&[id.to_owned(), "other-quota-id".to_owned()]).await,
+            Admission::Denied(DenyReason::Quota)
+        );
+        release_pair_ids(&[id.to_owned(), id.to_owned()]).await;
+        assert!(!ACTIVE_PER_ID.read().await.contains_key(id));
+        MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn concurrent_pair_ups_cannot_exceed_the_cap() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        MAX_SESSIONS_PER_ID.store(1, Ordering::SeqCst);
+        let id = "concurrent-quota-id".to_owned();
+        let one = admit_pair(std::slice::from_ref(&id));
+        let two = admit_pair(std::slice::from_ref(&id));
+        let (a, b) = tokio::join!(one, two);
+        let admitted = [a, b]
+            .iter()
+            .filter(|result| matches!(result, Admission::Admitted))
+            .count();
+        assert_eq!(admitted, 1, "concurrent same-ID pair-ups must admit exactly one");
+        assert_eq!(ACTIVE_PER_ID.read().await.get(&id).copied(), Some(1));
+        release_pair_ids(std::slice::from_ref(&id)).await;
+        assert!(!ACTIVE_PER_ID.read().await.contains_key(&id));
+        MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn drain_command_answers_every_argument_with_its_state() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        DRAINING.store(false, Ordering::SeqCst);
+        assert_eq!(check_cmd("drain", Limiter::new(1.)).await, "DRAINING: off\n");
+        assert_eq!(check_cmd("d on", Limiter::new(1.)).await, "DRAINING: on\n");
+        assert_eq!(check_cmd("drain", Limiter::new(1.)).await, "DRAINING: on\n");
+        assert_eq!(
+            check_cmd("drain banana", Limiter::new(1.)).await,
+            "DRAINING: on\n"
+        );
+        assert_eq!(check_cmd("drain off", Limiter::new(1.)).await, "DRAINING: off\n");
+        assert_eq!(
+            check_cmd("d restart", Limiter::new(1.)).await,
+            "DRAINING: off\n"
+        );
+        DRAINING.store(false, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn drain_gate_refuses_before_the_quota_gate() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        DRAINING.store(true, Ordering::SeqCst);
+        MAX_SESSIONS_PER_ID.store(1, Ordering::SeqCst);
+        let drain_before = SESSIONS_DENIED_DRAIN.load(Ordering::SeqCst);
+        let quota_before = SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst);
+        assert_eq!(
+            admit_pair(&["drain-quota-id".to_owned()]).await,
+            Admission::Denied(DenyReason::Drain)
+        );
+        assert_eq!(SESSIONS_DENIED_DRAIN.load(Ordering::SeqCst), drain_before + 1);
+        assert_eq!(SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst), quota_before);
+        DRAINING.store(false, Ordering::SeqCst);
+        MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn history_command_keeps_the_newest_entries_and_clears() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        HISTORY_CAPACITY.store(2, Ordering::SeqCst);
+        HISTORY.write().await.clear();
+        record_history(history_entry("hist-1", "id-a1", "id-b1")).await;
+        record_history(history_entry("hist-2", "id-a2", "id-b2")).await;
+        record_history(history_entry("hist-3", "id-a3", "id-b3")).await;
+        assert_eq!(HISTORY.read().await.len(), 2, "the ring must respect its capacity");
+        let out = check_cmd("history", Limiter::new(1.)).await;
+        assert!(out.contains("hist-2:") && out.contains("hist-3:"), "{out}");
+        assert!(!out.contains("hist-1:"), "the oldest entry must be evicted: {out}");
+        let newest = out.lines().next().unwrap_or_default();
+        assert!(newest.starts_with("hist-3:"), "newest entry must come first: {out}");
+        assert!(
+            newest.contains("closed") && newest.contains("id-a3 <-> id-b3"),
+            "the line must carry the end reason and both announced IDs: {out}"
+        );
+        assert_eq!(
+            check_cmd("history 1", Limiter::new(1.)).await.lines().count(),
+            1
+        );
+        assert_eq!(
+            check_cmd("history clear", Limiter::new(1.)).await,
+            "cleared\n"
+        );
+        assert!(check_cmd("history", Limiter::new(1.)).await.is_empty());
+        HISTORY_CAPACITY.store(0, Ordering::SeqCst);
+        record_history(history_entry("hist-off", "id-a", "id-b")).await;
+        assert!(HISTORY.read().await.is_empty(), "capacity 0 must disable recording");
+        assert_eq!(check_cmd("hy", Limiter::new(1.)).await, "");
+        HISTORY_CAPACITY.store(DEFAULT_HISTORY_CAPACITY, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn history_view_escapes_control_characters_in_announced_ids() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        HISTORY_CAPACITY.store(DEFAULT_HISTORY_CAPACITY, Ordering::SeqCst);
+        HISTORY.write().await.clear();
+        record_history(history_entry("escape-uuid", "bad\nid", "id-b")).await;
+        let out = check_cmd("history", Limiter::new(1.)).await;
+        assert!(out.contains("bad\\x0aid"), "a newline must be escaped: {out}");
+        assert_eq!(
+            out.lines().count(),
+            1,
+            "an announced ID must not forge extra reply lines: {out}"
+        );
+        HISTORY.write().await.clear();
+    }
+
+    #[tokio::test]
+    async fn history_clear_is_safe_while_sessions_finish() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        HISTORY_CAPACITY.store(DEFAULT_HISTORY_CAPACITY, Ordering::SeqCst);
+        HISTORY.write().await.clear();
+        let writer = tokio::spawn(async {
+            for i in 0..200 {
+                record_history(history_entry(&format!("race-{i}"), "id-a", "id-b")).await;
+            }
+        });
+        let clearer = tokio::spawn(async {
+            for _ in 0..200 {
+                HISTORY.write().await.clear();
+            }
+        });
+        let (writer, clearer) = tokio::join!(writer, clearer);
+        writer.unwrap();
+        clearer.unwrap();
+        assert!(
+            HISTORY.read().await.len() <= DEFAULT_HISTORY_CAPACITY,
+            "a concurrent clear must keep the ring consistent"
+        );
+        HISTORY.write().await.clear();
+    }
+
+    #[tokio::test]
+    async fn metrics_exposition_is_complete_and_label_disciplined() {
+        let out = build_metrics().await;
+        for name in [
+            "rustdesk_relay_sessions_active",
+            "rustdesk_relay_sessions_waiting",
+            "rustdesk_relay_sessions_total",
+            "rustdesk_relay_sessions_denied_total",
+            "rustdesk_relay_bytes_total",
+            "rustdesk_relay_history_entries",
+            "rustdesk_relay_drain_active",
+            "rustdesk_build_info",
+        ] {
+            assert!(out.contains(&format!("# HELP {name}")), "missing HELP for {name}");
+            assert!(out.contains(&format!("# TYPE {name}")), "missing TYPE for {name}");
+        }
+        assert!(out.contains("rustdesk_relay_sessions_denied_total{reason=\"quota\"}"));
+        assert!(out.contains("rustdesk_relay_sessions_denied_total{reason=\"drain\"}"));
+        assert!(out.contains(&format!(
+            "rustdesk_build_info{{version=\"{}\"}} 1",
+            crate::version::VERSION
+        )));
+        assert!(out.ends_with('\n'), "the exposition must end with a final LF");
+        for line in out.lines().filter(|line| line.starts_with("rustdesk_")) {
+            assert_eq!(
+                line.split_whitespace().count(),
+                2,
+                "sample line must not carry a timestamp: {line}"
+            );
+            if let Some(labels) = line.split('{').nth(1) {
+                let labels = labels.split('}').next().unwrap_or_default();
+                for label in labels.split(',') {
+                    let key = label.split('=').next().unwrap_or_default();
+                    assert!(
+                        key == "version" || key == "reason",
+                        "unexpected identity-bearing label {key} in {line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_get_metrics_is_served() {
+        assert!(metrics_request(b"GET /metrics HTTP/1.1\r\nHost: local\r\n\r\n"));
+        assert!(!metrics_request(b"POST /metrics HTTP/1.1\r\n\r\n"));
+        assert!(!metrics_request(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!metrics_request(b"GET /metrics?x=1 HTTP/1.1\r\n\r\n"));
+        assert!(!metrics_request(b"garbage"));
+    }
+
+    #[test]
+    fn invalid_env_values_fall_back_with_the_documented_default() {
+        let name = "WAVE5_TEST_ENV_CAPACITY";
+        std::env::remove_var(name);
+        assert_eq!(env_capacity(name, 512), 512);
+        std::env::set_var(name, "42");
+        assert_eq!(env_capacity(name, 512), 42);
+        std::env::set_var(name, "0");
+        assert_eq!(env_capacity(name, 512), 0);
+        std::env::set_var(name, "70000");
+        assert_eq!(env_capacity(name, 512), 512);
+        std::env::set_var(name, "abc");
+        assert_eq!(env_capacity(name, 512), 512);
+        std::env::remove_var(name);
+
+        let bind_name = "WAVE5_TEST_ENV_BIND";
+        let default: IpAddr = "127.0.0.1".parse().unwrap();
+        std::env::set_var(bind_name, "not-an-ip");
+        assert_eq!(env_ip(bind_name, default), default);
+        std::env::set_var(bind_name, "192.0.2.44");
+        assert_eq!(
+            env_ip(bind_name, default),
+            "192.0.2.44".parse::<IpAddr>().unwrap()
+        );
+        std::env::remove_var(bind_name);
     }
 }
 
@@ -1191,6 +2112,7 @@ mod message_size_tests {
     fn relay_request(uuid: &str) -> Vec<u8> {
         let mut msg = RendezvousMessage::new();
         msg.set_request_relay(RequestRelay {
+            id: format!("{uuid}-id"),
             uuid: uuid.to_owned(),
             ..Default::default()
         });
@@ -1309,6 +2231,7 @@ mod waiter_tests {
                 current.clone(),
                 "192.0.2.1:21117".parse().unwrap(),
                 Box::new(TestStream),
+                "waiter-id".to_owned(),
             ),
         );
         expire_waiter(&mut peers, "pair", &old);

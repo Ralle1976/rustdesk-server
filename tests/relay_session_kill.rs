@@ -31,6 +31,7 @@ impl Drop for Relay {
 fn request_relay_msg(uuid: &str) -> Vec<u8> {
     let mut msg = RendezvousMessage::new();
     msg.set_request_relay(RequestRelay {
+        id: format!("{uuid}-id"),
         uuid: uuid.to_owned(),
         ..Default::default()
     });
