@@ -77,9 +77,79 @@ given only the four blueprint documents:
 - Completeness score: low confidence (0), not actionable; the self-review
   added the explicit slice ordering pointer to the spec.
 
+## Stage 2 — cross-family EGM & gap veto (this stage)
+
+The dedicated stage-2 counter-audit ran the frozen stage-1 blueprint through
+a second, different model family (`subq-savant-1.4`, context-blind, given
+only the blueprint documents plus `src/relay_server.rs` for grounding
+checks), from the hostile perspective of an enterprise customer's chief
+architect, and returned **REJECT** with mandatory sharpenings. Independent
+code verification confirmed the two decisive grounding errors:
+
+1. **Final-byte loss:** `relay()` writes `USAGE` only on ≥1s ticks and a
+   `break` skips the tick — sessions shorter than one tick record no usage
+   at all, longer sessions lose their tail bytes. A history entry and
+   `bytes_total` built from the last `USAGE` row would undercount by
+   construction.
+2. **Invented convention claim:** the spec claimed invalid arguments
+   "answer the current state, mirroring `tb abc`" — but `tb abc` is silent
+   in the current console (verified in `check_cmd`: parse failure leaves the
+   reply empty). The definite-answer convention is a *fork* convention
+   (Wave 4's `sessions`/`kill`), now documented as such.
+
+Mandatory sharpenings that landed (zero product code):
+
+- §2.2 rewritten: park-time drain gate (drain = no new waiting legs), atomic
+  check-and-increment critical section for the quota gate (concurrent
+  same-ID pair-ups can no longer both admit), both announced IDs stored on
+  the session for ownership-checked pair-down, structured relay end contract
+  (`closed`/`killed`/`error`) with the exact loop-exit mapping (leg recv
+  errors classify as `error`, blocklist cut as `killed`), history append
+  bound to the ownership-checked teardown.
+- Quota-key normalization pinned: non-empty, ≤512 bytes, else refused — no
+  truncation (collisions), no sentinel bucket (bypass).
+- Targeted quota DoS via ID spoofing documented as a new accepted risk with
+  operator levers; history privacy/retention statement (IPs = personal
+  data; erasure = ring eviction + `history clear` + restart); denial-warn
+  rate rule (one per pair id per denying state).
+- Metrics listener hardening pinned (read deadline, request-line cap,
+  connection cap, one request per connection, `Connection: close`), bind
+  failure fail-soft + warn, exposition correctness (final LF, escaping,
+  deterministic order), `denied_total` split by a `reason` label,
+  `bytes_total` delta/final accounting.
+- Env/upgrade semantics frozen: invalid env → default + warn; `METRICS_PORT=0`
+  beats `METRICS_BIND`; defaults rationale (metrics default-on closes the
+  "feed my monitoring" benchmark gap, quota default-off preserves upstream
+  behaviour); restart semantics table (R1–R6).
+- Console aliases pinned (`quota(q)`, `drain(d)`, `history(hy)`); the
+  definite-answer fork convention documented honestly; acceptance checks
+  rewritten for determinism (Q8–Q12, D4/D9, R1–R6, M1/M3/M5b/M8–M10,
+  H1/H8/H9, C1/C5) and the (B) hook list extended (config reload, sink
+  trait, instance label, health route, history TTL, rate-limit and
+  quota-key-strategy hooks).
+
+Post-sharpening verdict gates (`subq-snap-latest`, different model family,
+context-blind, on the sharpened documents) — all pass:
+
+- Grounding matches code + end contract resolves tail loss and closed-vs-error:
+  0.9986
+- Pair-up atomicity (no concurrent same-ID double admission): 0.9988
+- ID normalization (no bypass, no collisions): 0.9995
+- Metrics hardening + exposition correctness: 0.9992
+- Env/upgrade/restart semantics predictable: 0.9997
+- Acceptance checks deterministic as written: 0.9996
+- (B) hooks reserved without promised behaviour: 0.9993
+- Final verdict — implementation may start without re-litigating core
+  accounting, concurrency or abuse decisions: 0.9976 → **PASS**
+
+Post-sharpening verdict: **PASS** for the implementation stage — the build
+wave can start on the sharpened spec without re-litigating core accounting,
+concurrency and abuse decisions.
+
 ## Go-preparation and remaining gaps
 
-1. **Stage 2 (next job):** implement the four slices per spec; acceptance
+1. **Next job (implementation stage):** implement the four serial slices
+   (quota → drain → history → metrics) per the sharpened spec; acceptance
    record appended to `docs/ACCEPTANCE_TESTS.md`; roadmap maturity only
    moves with that evidence.
 2. **Owner GO pending (unchanged):** release tag `1.1.17` and upstream PR

@@ -74,7 +74,9 @@ its reason to exist.
 
 ## 4. Wave 5 scope — operator guardrails & observability (this wave: spec freeze)
 
-Stage-1 blueprint wave (zero product code). Four features, each specified in
+Stage-1 blueprint wave (zero product code), sharpened by the Stage-2
+cross-family gap veto (different model family, hostile enterprise lens) —
+the spec documents carry those sharpenings. Four features, each specified in
 `docs/SPEC_WALL.md` with observable checks in `docs/ACCEPTANCE_TESTS.md`.
 Clear A/B separation per the enterprise-blueprint mandate:
 
@@ -107,6 +109,16 @@ Clear A/B separation per the enterprise-blueprint mandate:
   coordinated with upstream clients.
 - Persistent history (SQLite) — only if a real forensics need appears; the
   relay stays DB-less by upstream design.
+- Config-reload hook (SIGHUP or console `reload`) re-reading start-up env
+  knobs without a restart.
+- History/metrics sink trait so syslog/OTLP/HTTP sinks attach without
+  touching relay logic (the file sink becomes one implementation of it).
+- Instance label (`instance`/`relay_id`) reserved so scrapes from several
+  relay processes stay distinguishable at the aggregator.
+- Health/readiness route on the metrics listener for k8s-style deployments.
+- History TTL/redaction policy for in-memory retention beyond the ring cap.
+- Denial-log rate limiting beyond the per-pair-id rule (global sampling).
+- Quota-key strategy hook (announced ID vs source address vs both).
 
 ### Sequencing & slicing
 

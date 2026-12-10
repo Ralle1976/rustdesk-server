@@ -18,15 +18,20 @@ operator experience. (A future web console, if ever built, must re-pass the
 ## Console contract
 
 - **Command grammar:** `bare command` queries, `command <arg>` sets — with a
-  one-letter-or-short alias, and every command listed in `h` help. New
-  commands follow it exactly (`quota`, `drain`, `history`; existing style:
-  `tb`, `sb`, `sessions(s)`, `kill(k)`).
+  long name plus a short alias, and every command listed in `h` help. New
+  commands follow it exactly (`quota(q)`, `drain(d)`, `history(hy)`;
+  existing style: `tb`, `sb`, `sessions(s)`, `kill(k)`).
 - **Answers:** exactly one response per command connection. Query answers
-  are value lines or stable line lists; set answers mirror the value line of
-  the equivalent query (`tb 512` answers like bare `tb`).
+  are value lines or stable line lists. Wave 5 commands answer setters like
+  their bare query (`drain on` answers `DRAINING: on`) — a deliberate fork
+  addition, because the upstream console answers setters not at all
+  (`tb 512` is silent); Wave 4's `sessions`/`kill` already follow the fork
+  convention.
 - **Definite answers:** an invalid argument never silently does nothing — it
-  answers the current state (see `always-use-relay` rejection and `kill`
-  `true`/`false`). An operator must always learn what the server decided.
+  answers the current state (Wave 5 commands, Wave 4's `kill`
+  `true`/`false`). Fork convention again: upstream setters and unparseable
+  arguments are silent (`tb abc` produces no output). An operator must
+  always learn what the server decided.
 - **Line formats:** stable column order, space-separated, consistent decimal
   formatting (`{:.2}MB`, `{kb/s}kb/s` as today). The `history` line is a
   strict superset of the `sessions` line so an operator learns one shape.
@@ -44,12 +49,22 @@ operator experience. (A future web console, if ever built, must re-pass the
 - **Label discipline:** low-cardinality, non-identifying labels only (e.g.
   `version`). No client IDs, pair ids, IP addresses, no per-session series.
 - One exposition block per scrape, deterministic line order (metric name
-  order), no timestamps.
+  order), no timestamps. Counters reset to 0 on process restart — standard
+  Prometheus reset semantics.
+- **Listener hardening:** one request per connection, then close
+  (`Connection: close`); read deadline 10s; request line + headers capped
+  at 2 KiB; at most 8 concurrent connections; bind failure is fail-soft
+  (one `warn`, relay keeps serving, endpoint stays down).
+- **Exposition correctness:** every line LF-terminated with a final LF;
+  label values escaped (`\`, `"` and newline); only `GET /metrics` returns
+  200; anything else 404 + close.
 
 ## Logging contract
 
 - Levels: `info` for lifecycle lines (pair-up/teardown, listener binds),
   `warn` for denials and failures, one line per event — no per-leg spam.
+  Denial warns are rate-limited per pair id while the denying state
+  persists, so retry storms stay bounded.
 - No secrets, no key material, no absolute local paths in log lines.
 - Address lines use the same `<ip>:<port>` shape the console already prints.
 

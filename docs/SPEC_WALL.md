@@ -17,8 +17,11 @@ Grounding facts from the current tree (verified 2026-12-10, `src/relay_server.rs
   registries. `WaitingPeer` currently stores generation, address and stream —
   **not** the announced client ID.
 - The loopback console dispatches `h, tb, sb, ls, dt, t, usage(u),
-  sessions(s), kill(k), blocklist(B), ba/br, Ba/Br` with the convention
-  "bare command queries, argument sets".
+  sessions(s), kill(k), blacklist(b), blocklist(B), ba/br, Ba/Br` with the
+  convention "bare command queries, argument sets"; setter paths and
+  unparseable arguments are currently **silent** (`tb abc` and `tb 512`
+  produce no console output), so the definite-answer convention specified
+  below is a fork addition, not upstream parity.
 - No HTTP framework is in active use by the binaries (`axum` is declared but
   unused), so the metrics transport must not pull in a framework.
 
@@ -70,28 +73,68 @@ follow the existing `lazy_static` + atomics pattern; nothing persists to disk.
 | `METRICS_PORT` / `METRICS_BIND` | start-up config, init from env | metrics listener; default `21120` on `127.0.0.1`, `0` disables |
 
 `WaitingPeer` gains the announced client ID so pair-up knows both legs' IDs
-(the second leg's ID arrives in its own `RequestRelay` at pair time).
+(the second leg's ID arrives in its own `RequestRelay` at pair time). The
+session record stores **both** announced IDs at pair-up so pair-down
+decrements exactly what pair-up incremented, even across pair-id reuse.
 
-### 2.2 Pair-up flow (quota + drain + counters)
+**Env parsing contract:** the new knobs are parsed once at start-up; invalid
+or out-of-range values (`MAX_SESSIONS_PER_ID`, `HISTORY_CAPACITY` outside
+`0..=65535`, non-numeric `METRICS_PORT`, unparseable `METRICS_BIND`) fall
+back to the documented default with one `warn` line. `METRICS_PORT=0`
+disables the metrics listener regardless of `METRICS_BIND`.
 
-In `make_pair_`, when the second leg pairs with a waiting leg:
+### 2.2 Pair-up flow (drain + quota + counters)
+
+**Quota-key normalization.** Each announced ID (`RequestRelay.id` of either
+leg) used as a quota key must be non-empty and at most 512 bytes. An empty
+or over-bound ID refuses the pair at the gate (counted denial, reason
+`quota`). IDs are never truncated and never routed to a sentinel bucket —
+truncation collides distinct clients, a sentinel bucket is a quota bypass.
+The ID stays an opaque bounded string: never parsed, never trusted.
+
+**Park-time drain gate.** When a leg arrives and finds no waiting peer (the
+park path), the drain gate runs *before* parking: if `DRAINING`, the leg's
+socket closes immediately as one counted denial (reason `drain`). Drain
+means "no new waiting legs", not just "no new pairs"; a leg parked before
+drain started is not paired and expires via the existing 30s waiter path.
+
+**Pair-up gate — one atomic critical section.** When the second leg finds a
+parked peer, gate and accounting run under a single write lock, so a
+concurrent pair-up announcing the same ID cannot slip between check and
+increment. The parked leg is removed from `PEERS` first (as today); a
+rejected pair therefore destroys the parked leg's socket — intended, both
+legs are closed.
 
 1. Drain gate: if `DRAINING`, close both legs, log one `warn` line, increment
-   `SESSIONS_DENIED_TOTAL` (reason `drain`), do not record history.
-2. Quota gate: join both announced IDs; for each distinct ID, if
-   `MAX_SESSIONS_PER_ID > 0` and `ACTIVE_PER_ID[id] >= cap`, close both legs,
-   log one `warn` line, increment `SESSIONS_DENIED_TOTAL` (reason `quota`),
-   do not record history.
-3. Otherwise: existing pair-up continues unchanged, plus
+   the denial counter (reason `drain`), do not record history.
+2. Quota gate: join both announced IDs (normalized per above); for each
+   distinct ID, if `MAX_SESSIONS_PER_ID > 0` and `ACTIVE_PER_ID[id] >= cap`,
+   close both legs, log one `warn` line, increment the denial counter
+   (reason `quota`), do not record history.
+3. Admission: existing pair-up continues unchanged, plus
    `ACTIVE_PER_ID[id] += 1` for each distinct announced ID and
    `SESSIONS_TOTAL += 1`.
 
-Pair-down (existing teardown) mirrors step 3: decrement both IDs, remove
-empty entries, append the history entry from `SESSIONS` + final `USAGE`
-numbers + end reason (`closed`, `killed`, `error`).
+**Relay end contract.** The single teardown path after `relay()` returns owns
+all pair-down accounting, inside the existing ownership-checked `SESSIONS`
+removal (a reused client-chosen pair id must not corrupt another session's
+counts — decrement only the stored pair's own IDs, append history only when
+the ownership check passes). `relay()` must propagate its **final** transfer
+total and elapsed time to that teardown: today the loop writes `USAGE` only
+on ≥1s ticks and a `break` skips the tick, so sessions shorter than one tick
+record no usage at all and every longer session loses its tail bytes —
+history and `bytes_total` built from the last `USAGE` row would undercount
+by construction. `relay()` must also return a **structured end reason**:
 
-**Rejected alternative:** enforcing quota at park time — impossible correctly,
-because the waiting leg does not know its future peer's ID. The park-time
+| End reason | Meaning | Loop exit today |
+|---|---|---|
+| `killed` | operator-initiated end | console `kill` cancel; blocklist cut |
+| `error` | transport failure | any `Err` (idle timeout, send failure/timeout) **and** leg receive errors — today a recv error and a clean close are indistinguishable (`Ok(())` both); the contract requires classifying them |
+| `closed` | clean close by either leg | both recv sides returned `None` |
+
+**Rejected alternative:** enforcing the quota gate at park time — impossible
+correctly, because the waiting leg does not know its future peer's ID (the
+drain gate is at park time; the quota gate stays at pair-up). The park-time
 flood exposure (unlimited 30s-bounded waiting legs per ID) stays a known
 residual risk; the waiting-leg cap is a Tier 3 hook.
 
@@ -102,21 +145,23 @@ change that needs upstream coordination; the (B) hook keeps the door open.
 
 | Command | Behaviour |
 |---|---|
-| `quota` | reply: configured cap + top 20 IDs by active pairs (`<id>: <n>` lines) |
-| `quota <n>` | set cap live, range `0..=65535`; `0` disables; reply mirrors `tb`-style value line |
-| `drain` | reply: `DRAINING: on` / `DRAINING: off` |
-| `drain on` / `drain off` | flip the flag; reply mirrors the `always-use-relay` reply style |
-| `history [n]` | last `n` (default 20) finished sessions, newest first, one line each: pair id, both leg addresses, both announced IDs, duration, transferred MB, end reason |
+| `quota` / `q` | reply: configured cap + top 20 IDs by active pairs (`<id>: <n>` lines) |
+| `quota <n>` / `q <n>` | set cap live, range `0..=65535`; `0` disables; reply mirrors the bare `quota` reply. Lowering the cap below live usage never terminates sessions — the cap gates new pair-ups only; the ranking keeps listing over-cap IDs so the operator sees the tension |
+| `drain` / `d` | reply: `DRAINING: on` / `DRAINING: off` |
+| `drain on` / `drain off` | flip the flag; reply mirrors the bare `drain` reply |
+| `history [n]` / `hy [n]` | last `n` (default 20) finished sessions, newest first, one line each: pair id, both leg addresses, both announced IDs, duration, transferred MB, end reason |
 | `history clear` | wipe the ring; reply `cleared` |
 | help (`h`) | lists every new command, long and short forms per existing style |
 
-**Argument parsing (explicit, mirroring upstream behaviour):** `history`
-checks the literal subcommand `clear` first, then parses the argument as a
-row count; any other value (non-numeric, out of range, `drain banana`) leaves
-state unchanged and answers the same output as the bare query — the existing
-commands (`tb abc`, `always-use-relay Z`) behave exactly this way, so an
-operator always gets the current state as the answer and never an error
-envelope. `drain` accepts only `on`/`off` as setters.
+**Argument parsing (explicit fork convention):** the three new commands
+always answer — bare query, valid setter, *and* invalid argument answer the
+current state. This deliberately deviates from the current upstream console,
+where setters and unparseable arguments are silent (`tb abc` produces no
+output); it matches the fork's Wave 4 commands (`sessions`, `kill`), which
+already answer definitely. `history` checks the literal subcommand `clear`
+first, then parses the argument as a row count; any other value (non-numeric,
+out of range) answers the bare-query output, never an error envelope.
+`drain` accepts only `on`/`off` as setters.
 
 Out of scope for the console: setting `HISTORY_CAPACITY` or the metrics
 listener at runtime (start-up config only in V1).
@@ -124,13 +169,22 @@ listener at runtime (start-up config only in V1).
 ### 2.4 Metrics endpoint
 
 - Dedicated `TcpListener`, default `127.0.0.1:21120`; `METRICS_PORT=0`
-  disables; `METRICS_BIND` overrides the bind address (documented as an
-  explicit operator decision — the endpoint is read-only but exposes
-  counters).
-- Minimal hand-rolled HTTP: answer `GET /metrics` with `200 OK`,
-  `Content-Type: text/plain; version=0.0.4`, exposition lines; every other
-  request path/method gets `404` and the socket closes. No request body
-  parsing.
+  disables (and wins over `METRICS_BIND`); `METRICS_BIND` overrides the bind
+  address (documented as an explicit operator decision — the endpoint is
+  read-only but exposes counters; docs must say "put a reverse proxy with
+  auth in front").
+- Bind failure is fail-soft: one `warn` line, the relay keeps serving, the
+  metrics endpoint stays down (an auxiliary surface must not take the relay
+  down; the warn makes the outage visible).
+- Minimal hand-rolled HTTP with listener hardening: one request per
+  connection, then close (`Connection: close`); read deadline 10s; request
+  line + headers capped at 2 KiB (overflow closes the connection); at most
+  8 concurrent connections (excess closed immediately); only `GET /metrics`
+  gets `200 OK` with `Content-Type: text/plain; version=0.0.4`; every other
+  request path/method gets `404` and close. No request body parsing.
+- Exposition correctness (text format 0.0.4): every line LF-terminated and
+  the last byte of the body is LF; label values escaped (`\`, `"` and
+  newline); declaration order = exposition order; no timestamps.
 - Exposed metrics (all `rustdesk_relay_*`, HELP/TYPE lines mandatory):
 
 | Metric | Type | Meaning |
@@ -138,15 +192,16 @@ listener at runtime (start-up config only in V1).
 | `rustdesk_relay_sessions_active` | gauge | `SESSIONS` length |
 | `rustdesk_relay_sessions_waiting` | gauge | `PEERS` length |
 | `rustdesk_relay_sessions_total` | counter | lifetime pair-ups |
-| `rustdesk_relay_sessions_denied_total` | counter | quota + drain denials |
-| `rustdesk_relay_bytes_total` | counter | lifetime relayed bytes, monotonic via a process-lifetime counter fed by the usage ticks |
+| `rustdesk_relay_sessions_denied_total` | counter | quota + drain denials, split by a `reason` label (`quota`, `drain`) |
+| `rustdesk_relay_bytes_total` | counter | lifetime relayed bytes; fed from relay-task totals (per-tick deltas plus the final task total — `USAGE` rows are cumulative per session and must not be re-added wholesale) |
 | `rustdesk_relay_history_entries` | gauge | ring length |
 | `rustdesk_relay_drain_active` | gauge | `1` while draining |
 | `rustdesk_build_info{version="…"}` | gauge | constant `1`, labels: version only |
 
 **Label discipline:** no client IDs, no pair ids, no IP addresses — labels
-stay low-cardinality and non-identifying. If a future slice needs richer
-dimensions, it must re-pass this rule.
+stay low-cardinality and non-identifying. `reason` is the only non-`version`
+label allowed: two fixed values, non-identifying. If a future slice needs
+richer dimensions, it must re-pass this rule.
 
 ### 2.5 Tier map
 
@@ -208,11 +263,25 @@ leg socket isolation upstream provides; quota does not change it.
 **Accepted residual risks (documented, not fixed by Wave 5):**
 
 - Waiting-leg flood per ID (30s-bounded, upstream exposure; Tier 3 hook).
-- Announced-ID spoofing re-points quota accounting (protocol-inherent; the
-  operator's real lever against abuse stays blocklist + `kill`).
+- **Targeted quota denial via announced-ID spoofing (new with quota, accepted
+  for V1):** an attacker controlling both legs announces a victim's ID and
+  occupies its slots — the guard becomes a targeted denial lever against
+  that ID. Accepted because the cap defaults off, the attack is targeted
+  rather than mass-scale, and the operator levers (`blocklist`, `kill`, cap
+  tuning) remain; the Tier 3 quota-key-strategy hook (e.g. source-address
+  pinning) is the later mitigation.
 - The pre-existing X-Real-IP/X-Forwarded-For trust on the WebSocket port
   (upstream issue #634) — quota keys are IDs, not IPs, so it does not add a
   new bypass.
+- **History retention & privacy:** entries carry both leg addresses (IPs are
+  personal data) and announced IDs. Retention is process-lifetime, bounded
+  by the ring cap; erasure = capacity eviction, `history clear`, process
+  restart. Never persisted; a TTL policy is a (B) hook, and redirecting
+  history to disk requires the file-sink redaction policy first.
+- **Denial-log amplification:** each denial feeds one warn line and a
+  counter — rate-limited by contract to one warn per pair id while the
+  denying state (drain on / cap full for that ID) persists, so a client
+  retry storm cannot spam the log or amplify CPU via logging.
 
 ---
 
