@@ -250,3 +250,84 @@ context-blind, on the fixed `src/relay_server.rs`): slot release complete
 0.9993; "a quota leak or unescaped pair id remains" 0.0044 (i.e. no);
 escaping consistent with raw `kill` matching 0.9993; release gate closed
 0.9997 — all pass.
+
+## Stage 5 — PR readiness, consolidation check & wave handover
+
+Stage-5 QA on `fleet/job-mxhhm9lk-d3a65c` (2026-12-10). Nothing was tagged,
+deployed or published; the release gate stays closed.
+
+### Consolidation state (honest finding)
+
+At stage start, `origin/master` had already been fast-forwarded to the
+stage-4 tip `f9f30ae` — the whole Wave 5 chain (spec freeze, EGM sharpening,
+the four guardrail slices, both cross-audit fixes) is consolidated into
+`master`, with no open PR and no unmerged stage branch left. The portfolio
+ledger's snapshot ("Wave 4 on `master` @ `fe14d90`, stage-4 branch in merge
+preparation") was therefore stale: the merge preparation it demands is
+already factually done. This stage's branch is `master` plus this stage-5
+handover commit only; a later consolidation is a plain fast-forward. The
+release tag `1.1.17` and the upstream PR sync (#758/#764/#765) remain
+`waiting_go` — this stage changes nothing about that decision.
+
+### Independent re-verification (fresh runs on this branch, not carried over)
+
+- `cargo test --locked --all-features`: **71 passed / 0 failed**, split
+  exactly as documented — 18 hbbs lib unit, 36 hbbr bin unit, 17 real-binary
+  integration tests (quota 3, drain 1, history 1, metrics 1, plus the older
+  relay/hbbs binaries).
+- `cargo clippy --locked --all-features --all-targets`: no finding inside any
+  Wave 5 hunk. The two `relay_server.rs` findings (websocket handshake
+  callback at ~1094, websocket `recv` error construction at ~2230) are the
+  known pre-existing upstream warnings, outside the changed hunks; all other
+  warnings live in upstream files this wave never touched.
+- Zero-leak gate over the five Wave 5 commits: clean — no secrets, no
+  absolute local paths, no private IPs/hostnames, no AI artifacts. The only
+  non-loopback address material is RFC 5737/3849 documentation addresses in
+  tests and the project's own public GitHub URL in the wave-4 reference.
+- Doc-drift check: every hardening constant quoted in `CHANGELOG.md` and
+  `docs/environment-variables.md` matches the code (2 KiB request-head cap,
+  8 concurrent metrics connections, 10 s read deadline, 512-byte quota key,
+  metrics port 21120, env cap bound 65535). No drift.
+- Deep review of the shipped guardrail logic (gate order drain → quota,
+  atomic check-and-increment, admit↔release dedup symmetry for legs sharing
+  one ID, ownership-checked teardown on pair-id reuse, `saturating_sub`
+  final-byte remainder in `RELAYED_BITS_TOTAL`, metrics 404 discipline):
+  **no new defect found**. Both stage-4 cross-audit fixes were re-verified
+  line by line and are correct.
+
+### Ready-to-merge statement
+
+`master` @ `f9f30ae` is the merge-ready Wave 5 state: full suite green,
+clippy clean in changed hunks, zero-leak clean, docs consistent with code.
+This branch adds only this handover record. The `waiting_go` items (tag
+`1.1.17`, upstream PR sync) stay behind owner GO, as decided.
+
+## Wave 6 discovery gaps (customer & competitor view)
+
+Grounded in the `ROADMAP.md` benchmark pins (upstream OSS, RustDesk Server
+Pro, managed relays) and this stage's review. Ordered by customer pull:
+
+1. **Remote operator story.** The guardrails are loopback-console-only; a
+   managed relay competitor ships a web UI/API. The non-goal (no Pro-parity
+   web console) stands, but the cheapest customer-facing fix is a documented
+   remote-operation recipe (SSH tunnel / authenticated read-only reverse
+   proxy for `/metrics`) — operators today must be on the box.
+2. **Persistent audit trail.** History is a memory ring; forensics/SLA
+   proof dies with the process. The reserved (B) hooks — JSONL/file sink
+   with redaction policy, sink trait, history TTL — are the first real
+   customer pull; SQLite persistence stays behind a demonstrated need.
+3. **hbbs observability half.** Metrics cover hbbr only; the reserved
+   `rustdesk_hbbs_*` namespace (registrations, punch requests, online
+   status) is unbuilt, so monitoring still shows half the fleet.
+4. **Abuse surface beyond the pair gate.** Waiting-leg cap and per-IP quota
+   key hooks are unimplemented, and the stage-4 residual stands: a pair
+   whose entry was replaced by a reused pair id is invisible in `sessions`,
+   undercounted by `sessions_active`, and skipped in history — a pair-id
+   collision policy is still owed.
+5. **Multi-instance operations.** Drain is process-local (documented), no
+   instance label, no health/readiness route — fleet-wide drains are
+   per-node console calls and aggregator scrapes cannot distinguish relays.
+6. **Structural debt.** The module split of the upstream-sized
+   `relay_server.rs` / `rendezvous_server.rs` stays gated behind the
+   upstream PR sync (#758/#764/#765); together with tag `1.1.17` it fires
+   the moment owner GO arrives.
