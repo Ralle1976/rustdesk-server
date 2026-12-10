@@ -244,3 +244,9 @@ pair-id-collision policy stays a later hook.
 **PASS** for Stage 5 (PR readiness): full suite green, E2E/pentest/Tier-1–3
 checks pass, cross-family findings fixed and regression-tested. The release
 tag `1.1.17` and the upstream PR sync (#758/#764/#765) remain `waiting_go`.
+
+Post-fix calibrated gates (`subq-snap-latest`, different model family,
+context-blind, on the fixed `src/relay_server.rs`): slot release complete
+0.9993; "a quota leak or unescaped pair id remains" 0.0044 (i.e. no);
+escaping consistent with raw `kill` matching 0.9993; release gate closed
+0.9997 — all pass.
