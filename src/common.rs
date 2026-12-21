@@ -80,10 +80,16 @@ pub(crate) fn get_expired_time() -> Instant {
 
 #[allow(dead_code)]
 fn parse_server_port(port: &str) -> ResultType<u16> {
-    if port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
         hbb_common::anyhow::bail!("invalid port");
     }
-    port.parse().context("invalid port")
+    // `to_socket_addrs` accepted zero-padded ports such as `:080`, so only the
+    // parsed value decides, not the spelling.
+    let port = port.parse::<u16>().context("invalid port")?;
+    if port == 0 {
+        hbb_common::anyhow::bail!("invalid port");
+    }
+    Ok(port)
 }
 
 #[allow(dead_code)]
@@ -116,13 +122,15 @@ fn validate_server_addr(host: &str) -> ResultType<()> {
     if host.is_empty() {
         hbb_common::anyhow::bail!("empty server address");
     }
-    if let Some(rest) = host.strip_prefix('[') {
-        let (addr, port) = rest
-            .split_once("]:")
+    if host.starts_with('[') {
+        // Parsing the whole endpoint keeps numeric scope ids such as
+        // `[fe80::1%3]:21117` valid, which `Ipv6Addr` alone rejects.
+        let endpoint = host
+            .parse::<std::net::SocketAddrV6>()
             .context("invalid bracketed IPv6 address")?;
-        addr.parse::<std::net::Ipv6Addr>()
-            .context("invalid IPv6 address")?;
-        parse_server_port(port)?;
+        if endpoint.port() == 0 {
+            hbb_common::anyhow::bail!("invalid port");
+        }
         return Ok(());
     }
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -574,6 +582,8 @@ mod tests {
             "2001:db8::1",
             "::1",
             "[2001:db8::1]:21117",
+            "[fe80::1%3]:21117",
+            "relay.example.invalid:080",
         ] {
             assert!(
                 test_if_valid_server(valid, "relay-servers").is_ok(),
@@ -597,7 +607,6 @@ mod tests {
             ":21117",
             "relay.example.com:",
             "relay.example.com:0",
-            "relay.example.com:080",
             "relay.example.com:65536",
             "relay.example.com:abc",
             "relay.example.com:+21117",
