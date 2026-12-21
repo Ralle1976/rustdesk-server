@@ -90,7 +90,7 @@ separate aggregate cap.
 These may also be placed in `.env` using the uppercase spellings shown above
 (e.g. `SINGLE_BANDWIDTH=256`).
 
-### Relay guardrails (quota, history, metrics)
+### Relay guardrails (quota, history, metrics, audit sink)
 
 These knobs are read once at start‑up; an invalid or out‑of‑range value falls
 back to the documented default with one `warn` line. They have no CLI flag and
@@ -102,6 +102,38 @@ cannot be changed at runtime except where noted.
 | `HISTORY_CAPACITY` | `512` | Number of finished sessions kept in the in‑memory history ring (`0..=65535`). `0` disables recording. The ring is memory‑only and resets on restart. |
 | `METRICS_PORT` | `21120` | Port of the read‑only metrics listener. `0` disables the listener regardless of `METRICS_BIND`. An unparseable or out‑of‑range value falls back to `21120`. |
 | `METRICS_BIND` | `127.0.0.1` | Bind address of the metrics listener. The default keeps it loopback‑only; widening it is an explicit operator decision — put a reverse proxy with authentication in front. An unparseable value falls back to loopback. |
+| `AUDIT_SINK_FILE` | *(unset)* | Path of the JSONL audit file. Unset or empty keeps the relay memory‑only (upstream behaviour). One JSON object per finished session is appended; a created file gets owner‑only permissions (0600). Rotation works by a plain move/delete while running — the next record recreates the file. Relative paths resolve against the working directory. |
+| `AUDIT_SINK_REDACT` | `on` | Redaction policy for the audit file: `on` (default) writes `<redacted>` for both leg addresses (IPs are personal data); `off` writes the clear addresses — an explicit operator decision, the file then carries IPs indefinitely, erasure is deleting the file. Any other value falls back to `on` with one `warn`. Setting it without `AUDIT_SINK_FILE` logs a `warn` (the sink stays disabled). |
+
+### The audit sink file
+
+When `AUDIT_SINK_FILE` is set, `hbbr` appends one JSON line per **finished**
+session (denials are not recorded — they live in the metrics `denied_total`
+counter and the rate‑limited warn lines). One relay instance = one file: do
+not point two relays at the same path (append ordering is per‑instance).
+
+```json
+{"ts":1766310000,"uuid":"a1b2c3","a":"<redacted>","b":"<redacted>","id_a":"112233445","id_b":"556677889","duration_secs":12,"bytes":48311,"reason":"closed","superseded":false}
+```
+
+* `ts` — Unix seconds of the teardown moment. `uuid` — the client‑chosen pair
+  id. `a`/`b` — the two leg addresses (`a` = pairing leg, `b` = parked leg),
+  redacted by default. `id_a`/`id_b` — the two announced client IDs (kept in
+  clear text: they are the operational identity the loopback console shows
+  as well; JSON‑escaped so a crafted id cannot forge lines). `duration_secs`
+  — session duration. `bytes` — total relayed volume. `reason` — `closed`,
+  `killed` or `error`. `superseded` — `true` when a concurrent pair with the
+  same pair id replaced this session's registry entry while it relayed; the
+  memory ring skips such entries, but a persistent trail must not be
+  selectively erasable by a pair‑id‑reuse race.
+* Erasure: `history clear` wipes only the memory ring — **it does not touch
+  the file**. Erasing persisted history means deleting the file (or applying
+  a retention policy in a post‑processing pipeline). The file carries
+  announced IDs (device identifiers) even when addresses are redacted, so
+  treat it as personal data with an operator‑owned retention policy. A built‑in
+  TTL/rotation knob is a reserved hook, not implemented in V1.
+* Denials (quota/drain) are not audit‑file records; they are observable via
+  `rustdesk_relay_sessions_denied_total` and the warn lines.
 
 The metrics listener serves `GET /metrics` in Prometheus text format 0.0.4
 (`Content-Type: text/plain; version=0.0.4`). Every other method or path gets a

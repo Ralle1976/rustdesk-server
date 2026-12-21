@@ -2,7 +2,8 @@
 
 Design contract for a headless Rust server. There is no GUI, no web
 frontend and no colors to pick: the "surface" an operator touches is the
-loopback console, the log stream and the metrics exposition. This document
+loopback console, the log stream, the metrics exposition and — since the
+Wave 6 audit sink — the optional JSONL audit file. This document
 pins how those surfaces look and feel, so every wave ships the same
 operator experience. (A future web console, if ever built, must re-pass the
 `anti-slop-design` standard before a single line of CSS.)
@@ -61,6 +62,22 @@ operator experience. (A future web console, if ever built, must re-pass the
 - **Exposition correctness:** every line LF-terminated with a final LF;
   label values escaped (`\`, `"` and newline); only `GET /metrics` returns
   200; anything else 404 + close.
+
+## Audit file contract
+
+- The audit file (`AUDIT_SINK_FILE`) is a machine surface like the metrics
+  exposition: **JSONL**, one compact JSON object per finished session, one
+  line, LF-terminated, one file per relay instance.
+- serde_json escapes the attacker-chosen ids (pair id, announced IDs), so a
+  crafted id cannot forge extra lines — the same guarantee `display_id`
+  gives the console and log lines.
+- Redaction policy: leg addresses default to `<redacted>` (IPs are personal
+  data); `AUDIT_SINK_REDACT=off` is the operator's explicit opt-out.
+  Created files get owner-only permissions (0600). Erasure = deleting the
+  file; `history clear` touches only the memory ring.
+- Failure discipline matches the logging contract: one `warn` per failing
+  sink (latch: further failures stay silent until a write succeeds), the
+  relay never stops relaying over the audit file.
 
 ## Logging contract
 

@@ -1,4 +1,5 @@
 use clap::App;
+mod audit_sink;
 mod common;
 mod relay_server;
 use flexi_logger::*;

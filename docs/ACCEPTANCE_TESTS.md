@@ -1,7 +1,7 @@
-# ACCEPTANCE TESTS — rustdesk-server Wave 5
+# ACCEPTANCE TESTS — rustdesk-server Wave 5 & 6
 
 Deterministic, observable checks for the Wave 5 features (per-ID quota, drain
-mode, metrics endpoint, session history). Each check names the observable
+mode, metrics endpoint, session history) and the Wave 6 audit sink. Each check names the observable
 answer — console reply, metric line, socket behaviour — so the build wave can
 turn them into unit and real-binary integration tests in the existing style
 (`tests/*.rs` spawn the real binaries; unit tests drive the registries
@@ -83,6 +83,26 @@ metrics, while denial `warn` lines are rate-limited per pair id (SPEC_WALL
 | H7 | Denied pair-up (quota/drain) | no history entry |
 | H8 | Teardown error path (leg recv error instead of clean close) | entry recorded with end reason `error` (leg recv errors classify as `error`, not as clean closes); no double-append when both legs fail (single teardown path) |
 | H9 | `history clear` while a session finishes concurrently (unit test on the registry) | no panic, ring length stays consistent; the finishing entry either lands or is cleanly dropped by the clear |
+
+## A — audit sink (Wave 6 stage 1)
+
+Deterministic checks for the persistent audit trail (`AUDIT_SINK_FILE`,
+`AUDIT_SINK_REDACT`; SPEC_WALL §6 amendment). Default is off — backward
+compatible with upstream.
+
+| # | Check | Observable result |
+|---|---|---|
+| A1 | `AUDIT_SINK_FILE` unset (every pre-existing test's environment) | no audit file, relay behaviour unchanged — the default keeps upstream behaviour |
+| A2 | One finished session with `AUDIT_SINK_FILE` set | the file gains exactly one JSON line: `ts`, `uuid`, `a`, `b`, `id_a`, `id_b`, `duration_secs`, `bytes` (final partial-tick bytes included), `reason`, `superseded`; LF-terminated; every line parses |
+| A3 | Default redaction | `a`/`b` are `<redacted>`; no raw address appears in the file |
+| A4 | `AUDIT_SINK_REDACT=off` | clear leg addresses are written — the documented operator opt-out |
+| A5 | `AUDIT_SINK_REDACT=banana` | start-up falls back to `on` with one `warn`; with no `AUDIT_SINK_FILE` a set `AUDIT_SINK_REDACT` warns that the sink stays disabled |
+| A6 | `HISTORY_CAPACITY=0` with a sink file | the ring stays empty but the sink still records — the knobs are independent |
+| A7 | Pair-id reuse replaces the registry entry, the replaced pair ends | its audit line reads `superseded: true` with the pair's own announced IDs; the replacement's line stays `superseded: false` and untouched; the memory ring skips both ends for the replaced pair (stage-4 residual unchanged) |
+| A8 | A pair id contains newline/control characters | the audit file stays one-intact-line-per-session (serde_json escaping), the announced IDs parse back exactly |
+| A9 | The sink path is unwritable (directory) | exactly one `warn` (latch), the relay keeps serving; a later successful write disarms the latch; a failure after a success warns again |
+| A9b | Concurrent session ends | every line lands intact (one line per end, no interleaving artifacts) |
+| A10 | Freshly created audit file (unix) | permissions `0600` (owner-only); an existing file keeps its mode |
 
 ## C — console & conventions (cross-feature)
 
@@ -226,3 +246,41 @@ exhausted its answer budget after the accounting finding; the narrowed second
 pass confirmed the injection finding and reported no further defect. The
 desktop/mobile visual check is not applicable — this repository has no UI,
 3D or game surface; the operator surfaces are the text transcripts above.
+
+## Verification record — Wave 6 stage 1 (audit sink)
+
+Date: 2026-12-21 · branch: `fleet/job-mxx9h96r-ded7b0` · base: master `7c490b7`
+
+| Gate | Observed result |
+|---|---|
+| `cargo test --locked --all-features` | **79 passed, 0 failed**: 18 lib, 41 hbbr unit (5 new audit-sink unit tests), 20 integration across 15 files (3 new `relay_audit_sink` tests) |
+| `cargo clippy --locked --all-features --all-targets` | clean in every changed hunk; the two pre-existing upstream findings remain (`relay_server.rs:1129`, `relay_server.rs:2265`, unmodified code) |
+| Zero-leak scan of the slice diff | PASS — test literals are RFC 5737 documentation ranges (`203.0.113.x`, `192.0.2.x`), no private-range or real addresses, no absolute local paths, no secrets, no AI artifacts |
+
+Check id → where it is asserted:
+
+- A1 (default off) — `audit_sink::tests::from_env_defaults_to_disabled_when_unset`
+  plus the whole integration suite running without `AUDIT_SINK_FILE`.
+- A2/A3/A7 — the three tests in `tests/relay_audit_sink.rs`: default
+  redaction with ring independence (`HISTORY_CAPACITY=0`), `off` opt-out,
+  superseded truth on pair-id reuse.
+- A4/A9/A9b — `from_env` parsing, the warn-latch flip/recover unit test, and
+  the 8-thread concurrent-append unit test.
+- A8 — `audit_line_stays_one_json_object_for_hostile_ids` (newline, control
+  char and backslash pair ids stay one intact JSON object each).
+- A5 — frozen-env-contract discipline (one warn, documented fallback) for an
+  invalid `AUDIT_SINK_REDACT` and for the set-without-file misconfiguration
+  hint; same `log::warn!` pattern as the Wave 5 knobs.
+- A10 (0600) — implemented in `FileSink::record` via `OpenOptionsExt`;
+  verified by inspection, not machine-asserted (mode checks are
+  platform-dependent).
+- A1–A10 apply to hbbr only; Q/D/M/H/C/R checks are unchanged and still
+  green in the full suite.
+
+Honest notes: the 0600 mode applies to files the sink creates itself; an
+operator-managed file keeps its own mode. The superseded integration test
+(A7) proves the pairing leg's teardown ordering through the console quota
+answer (`a3-tcp2: 1`) instead of timing, so it is not racy on slow machines.
+The stage-4 cross-audit was NOT re-run for this slice; its findings are
+pre-dated by the new superseded-truth audit line, which the stage-5 record
+lists as the open follow-up this stage closes.

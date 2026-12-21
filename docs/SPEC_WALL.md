@@ -320,3 +320,36 @@ existing test style in `tests/`). The deterministic checks live in
 --all-features` and `cargo clippy --locked --all-features --all-targets` with
 findings only outside changed hunks accepted. Maturity in the fleet roadmap
 only moves when that evidence exists.
+
+---
+
+## 6. Wave 6 amendment — the audit sink un-freezes disk persistence
+
+The §3 statement "never persisted" was the Wave 5 state, not a law for every
+future wave: the handover's Wave 6 gap list names the persistent audit trail
+"the first real customer pull". This amendment replaces the §3 line above:
+
+- **Sink seam (the reserved hook):** `AuditSink { fn record(&AuditRecord) }`
+  in `src/audit_sink.rs`; V1 ships the JSONL `FileSink`. Later sinks (SQLite,
+  syslog, structured logging) implement the same trait.
+- **Redaction policy (the §3 gate):** leg addresses are personal data and
+  default to `<redacted>`; `AUDIT_SINK_REDACT=off` is the operator's explicit
+  opt-out. Announced IDs stay in clear text — they are the operational
+  identity the loopback console and `history` already show, and a hashed ID
+  would break the cross-surface correlation an operator needs for forensics.
+  The trade-off is documented: the file carries device identifiers, so it is
+  personal data with an operator-owned retention policy (erasure = delete
+  the file; `history clear` touches only the ring; built-in TTL/rotation
+  stays a reserved hook).
+- **Truthfulness:** a pair whose `SESSIONS` entry was replaced by a reused
+  pair id gets an audit line with `superseded: true`. The ring still skips
+  such entries (stage-4 residual unchanged); a persistent trail must not be
+  selectively erasable by a pair-id-reuse race.
+- **Knobs:** `AUDIT_SINK_FILE` (path doubles as the on/off switch; unset
+  keeps the relay memory-only = upstream behaviour), `AUDIT_SINK_REDACT`
+  (`on`/`off`, invalid → `on` + one warn; set-without-file warns). Created
+  files get owner-only permissions (0600, unix). One file per relay
+  instance; rotation = external move/delete, the next record recreates it.
+- **Field list:** `ts` (Unix seconds), `uuid`, `a`, `b`, `id_a`, `id_b`,
+  `duration_secs`, `bytes` (= `total_bits / 8`, the same conversion the
+  metrics counter and the console history line use), `reason`, `superseded`.

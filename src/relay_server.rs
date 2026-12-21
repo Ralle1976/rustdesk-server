@@ -20,6 +20,7 @@ use hbb_common::{
     ResultType,
 };
 use sodiumoxide::crypto::sign;
+use crate::audit_sink::{self, AuditRecord};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::prelude::*,
@@ -203,6 +204,13 @@ pub async fn start_with_bind(
         env_capacity("HISTORY_CAPACITY", DEFAULT_HISTORY_CAPACITY),
         Ordering::SeqCst,
     );
+    // The audit sink is start-up config too (Wave 6): unset keeps the relay
+    // memory-only, and a set AUDIT_SINK_REDACT without a file is a
+    // misconfiguration that must not fail silently.
+    match audit_sink::from_env() {
+        Some(sink) => audit_sink::init(Some(sink)),
+        None => audit_sink::warn_misconfigured_env(),
+    }
     start_metrics_listener().await;
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
@@ -479,7 +487,7 @@ async fn finish_pair(
     match owned {
         Some((id_a, id_b)) => {
             release_pair_ids(&[id_a.clone(), id_b.clone()]).await;
-            record_history(HistoryEntry {
+            let entry = HistoryEntry {
                 uuid: uuid.to_owned(),
                 a,
                 b,
@@ -488,12 +496,39 @@ async fn finish_pair(
                 elapsed_secs: end.elapsed_secs,
                 total_bits: end.total_bits,
                 reason: end.reason,
-            })
-            .await;
+            };
+            audit_sink::record(&AuditRecord {
+                uuid: &entry.uuid,
+                a: entry.a,
+                b: entry.b,
+                id_a: &entry.id_a,
+                id_b: &entry.id_b,
+                duration_secs: entry.elapsed_secs,
+                bytes: entry.total_bits / 8,
+                reason: end.reason.as_str(),
+                superseded: false,
+            });
+            record_history(entry).await;
         }
         // The entry was replaced by a pair with the same client-chosen id: the
         // ended pair still releases its own slots, but never the replacement's.
-        None => release_pair_ids(&[pair_a.to_owned(), pair_b.to_owned()]).await,
+        // The audit trail keeps the truth anyway (`superseded: true`): the
+        // memory ring skips the entry, but a persistent trail must not be
+        // selectively erasable by a same-pair-id race.
+        None => {
+            release_pair_ids(&[pair_a.to_owned(), pair_b.to_owned()]).await;
+            audit_sink::record(&AuditRecord {
+                uuid,
+                a,
+                b,
+                id_a: pair_a,
+                id_b: pair_b,
+                duration_secs: end.elapsed_secs,
+                bytes: end.total_bits / 8,
+                reason: end.reason.as_str(),
+                superseded: true,
+            });
+        }
     }
 }
 

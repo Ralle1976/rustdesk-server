@@ -55,6 +55,16 @@ documented here, newest first.
 
 ### Added
 
+- hbbr: an optional persistent audit sink (`AUDIT_SINK_FILE`, off by default):
+  one JSON line per finished relay session, appended to the operator's file
+  with owner-only permissions. Leg addresses are redacted by default
+  (`AUDIT_SINK_REDACT=off` writes them in clear text — an explicit operator
+  decision); announced IDs stay as the operational identity, JSON-escaped so
+  a crafted id cannot forge lines. A pair whose registry entry was replaced
+  by a reused pair id still gets a truthful `superseded: true` line instead
+  of vanishing from a persistent trail. The in-memory history ring is
+  untouched (`HISTORY_CAPACITY=0` does not disable the sink), the reserved
+  sink-trait seam keeps later sinks (SQLite, syslog) startable.
 - hbbr: a per-ID relay quota (`MAX_SESSIONS_PER_ID`, off by default) that caps
   concurrent relay pairs per announced client ID at pair-up. A refused pair is
   counted per reason and closed on both legs. The console `quota` (`q`)
