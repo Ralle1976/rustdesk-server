@@ -82,6 +82,12 @@ its reason to exist.
   cross-audit fixed quota slot release on pair-id reuse and escaped pair ids
   on the console/log surfaces. Merge, tag and upstream sync stay
   `waiting_go`.
+- **Wave 6 (stage 1, this branch):** persistent audit trail — `AuditSink`
+  trait seam + JSONL `FileSink` (`AUDIT_SINK_FILE`, `AUDIT_SINK_REDACT`),
+  redacted leg addresses by default, superseded-truth lines for pair-id
+  reuse, JSONL contract in `DESIGN.md`, SPEC_WALL §6 amendment, acceptance
+  checks A1–A10. On `fleet/job-mxx9h96r-ded7b0`; handover:
+  `docs/wave-6-rustdesk-server.md`.
 
 ---
 
