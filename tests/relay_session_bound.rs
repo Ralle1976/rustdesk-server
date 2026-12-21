@@ -93,6 +93,8 @@ fn non_loopback_ipv4() -> IpAddr {
 
 async fn start_hbbr() -> Relay {
     let port = reserve_ports();
+    // Resolved before the spawn: a lookup that panics must not leave hbbr running.
+    let ip = non_loopback_ipv4();
 
     let dir = TempDir::new().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
@@ -101,7 +103,6 @@ async fn start_hbbr() -> Relay {
         .current_dir(dir.path())
         .spawn()
         .unwrap();
-    let ip = non_loopback_ipv4();
     let addr: SocketAddr = SocketAddr::new(ip, port);
     let ws_addr: SocketAddr = SocketAddr::new(ip, port + 2);
     let mut relay = Relay {
@@ -111,9 +112,12 @@ async fn start_hbbr() -> Relay {
         _dir: dir,
     };
 
-    // Readiness: hbbr accepts connections once it is listening.
+    // Readiness: hbbr binds the relay and the websocket listener one after the
+    // other, so both have to accept before the test continues.
     for _ in 0..50 {
-        if TcpStream::connect(relay.addr).await.is_ok() {
+        if TcpStream::connect(relay.addr).await.is_ok()
+            && TcpStream::connect(relay.ws_addr).await.is_ok()
+        {
             return relay;
         }
         if let Ok(Some(status)) = relay.child.try_wait() {
