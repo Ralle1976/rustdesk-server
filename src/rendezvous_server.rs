@@ -217,6 +217,7 @@ impl RendezvousServer {
         rmem: usize,
     ) -> ResultType<()> {
         let (key, sk) = Self::get_server_sk(key)?;
+        load_from_env();
         let nat_port = port - 1;
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
@@ -977,6 +978,16 @@ impl RendezvousServer {
         }
     }
 
+    /// Sends a keepalive ping on a websocket leg; a leg that no longer owns its
+    /// sink cannot be probed.
+    #[inline]
+    async fn ping_sink(sink: &mut Option<Sink>) -> ResultType<()> {
+        if let Some(Sink::Ws(ws)) = sink.as_mut() {
+            ws.send(tungstenite::Message::Ping(Bytes::new())).await?;
+        }
+        Ok(())
+    }
+
     #[inline]
     async fn send_to_tcp_sync(
         &mut self,
@@ -1337,17 +1348,43 @@ impl RendezvousServer {
                 .read_buffer_size(WS_BUFFER_SIZE)
                 .write_buffer_size(WS_BUFFER_SIZE);
             let ws_stream = timeout(
-                30_000,
+                handshake_timeout_ms(),
                 tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
             )
             .await??;
             let (a, mut b) = ws_stream.split();
             sink = Some(Sink::Ws(a));
-            while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+            let mut liveness = Liveness::new();
+            loop {
+                // A leg whose sink moved to the punch-hole flow can no longer
+                // be pinged, so it keeps the plain read deadline.
+                let received = if matches!(sink, Some(Sink::Ws(_))) {
+                    tokio::select! {
+                        msg = b.next() => Some(msg),
+                        _ = liveness.tick() => None,
+                    }
+                } else {
+                    match timeout(30_000, b.next()).await {
+                        Ok(msg) => Some(msg),
+                        Err(_) => break,
+                    }
+                };
+                let Some(msg) = received else {
+                    if liveness.is_dead() || Self::ping_sink(&mut sink).await.is_err() {
                         break;
                     }
+                    continue;
+                };
+                match msg {
+                    Some(Ok(tungstenite::Message::Binary(bytes))) => {
+                        liveness.inbound();
+                        if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                            break;
+                        }
+                    }
+                    // Control frames only prove the leg is alive.
+                    Some(Ok(_)) => liveness.inbound(),
+                    Some(Err(_)) | None => break,
                 }
             }
         } else {

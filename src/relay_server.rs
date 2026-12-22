@@ -196,6 +196,7 @@ pub async fn start_with_bind(
     key: &str,
 ) -> ResultType<()> {
     let key = get_server_sk(key)?;
+    crate::common::load_from_env();
     // The Wave 5 guardrail knobs are parsed once at start-up (SPEC_WALL §2.1):
     // an io_loop restart must not reset a live console override.
     MAX_SESSIONS_PER_ID.store(env_capacity("MAX_SESSIONS_PER_ID", 0), Ordering::SeqCst);
@@ -1118,7 +1119,7 @@ async fn make_pair(
             .read_buffer_size(WS_BUFFER_SIZE)
             .write_buffer_size(WS_BUFFER_SIZE);
         let ws_stream = timeout(
-            30_000,
+            crate::common::handshake_timeout_ms(),
             tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
         )
         .await??;
@@ -1129,11 +1130,39 @@ async fn make_pair(
     Ok(())
 }
 
+/// Waits for a leg's first application message. A raw leg keeps the 30s read
+/// deadline; a websocket leg is pinged while it stays quiet, so an idle but
+/// alive peer is not dropped (rustdesk-server#704) while a silent one still is.
+async fn first_message(stream: &mut impl StreamTrait) -> Option<Result<BytesMut, Error>> {
+    if !stream.is_ws() {
+        return timeout(30_000, stream.recv()).await.ok().flatten();
+    }
+    let mut liveness = crate::common::Liveness::new();
+    loop {
+        let received = tokio::select! {
+            res = stream.recv() => Some(res),
+            _ = liveness.tick() => None,
+        };
+        let Some(res) = received else {
+            if liveness.is_dead() || stream.ping().await.is_err() {
+                return None;
+            }
+            continue;
+        };
+        match res {
+            // Control frames arrive as an empty payload: they prove the peer is
+            // alive but are not the relay request.
+            Some(Ok(bytes)) if bytes.is_empty() => liveness.inbound(),
+            other => return other,
+        }
+    }
+}
+
 /// Checks a configured relay key and pairs a request with a waiting connection.
 async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
     let mut stream = stream;
     stream.set_max_packet_length(MAX_RELAY_REQUEST_LEN);
-    if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
+    if let Some(Ok(bytes)) = first_message(&mut stream).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 // The pair id is attacker-chosen text: escape it before it
@@ -2186,6 +2215,10 @@ fn get_server_sk(key: &str) -> ResultType<String> {
 trait StreamTrait: Send + Sync + 'static {
     async fn recv(&mut self) -> Option<Result<BytesMut, Error>>;
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()>;
+    /// Sends a transport-level keepalive probe; a transport without one does nothing.
+    async fn ping(&mut self) -> ResultType<()> {
+        Ok(())
+    }
     fn is_ws(&self) -> bool;
     fn set_raw(&mut self);
     fn set_max_packet_length(&mut self, n: usize);
@@ -2236,6 +2269,10 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
 
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()> {
         Ok(self.send(tungstenite::Message::Binary(bytes)).await?)
+    }
+
+    async fn ping(&mut self) -> ResultType<()> {
+        Ok(self.send(tungstenite::Message::Ping(Bytes::new())).await?)
     }
 
     fn is_ws(&self) -> bool {
@@ -2405,5 +2442,62 @@ mod waiter_tests {
         assert_eq!(websocket_port(u16::MAX - 2).unwrap(), u16::MAX);
         assert!(websocket_port(u16::MAX - 1).is_err());
         assert!(websocket_port(u16::MAX).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ws_liveness_tests {
+    use super::*;
+
+    fn relay_request(uuid: &str) -> Vec<u8> {
+        let mut msg = RendezvousMessage::new();
+        msg.set_request_relay(RequestRelay {
+            id: format!("{uuid}-id"),
+            uuid: uuid.to_owned(),
+            ..Default::default()
+        });
+        msg.write_to_bytes().unwrap()
+    }
+
+    /// A control frame ahead of the relay request proves the leg is alive; it
+    /// must not be taken for the request itself.
+    #[hbb_common::tokio::test]
+    async fn control_frame_before_the_relay_request_keeps_the_leg_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            allow_err!(make_pair(stream, addr, "", <Limiter>::new(f64::INFINITY), true).await);
+        });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}"), stream)
+            .await
+            .unwrap();
+
+        ws.send(tungstenite::Message::Ping(Bytes::new()))
+            .await
+            .unwrap();
+        let pong = timeout(5_000, async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, tungstenite::Message::Pong(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("hbbr never answered the ping");
+        assert!(pong, "hbbr closed the leg instead of answering the ping");
+
+        ws.send(tungstenite::Message::Binary(relay_request("ping-first").into()))
+            .await
+            .unwrap();
+        timeout(5_000, async {
+            while !PEERS.lock().await.contains_key("ping-first") {
+                sleep(0.01).await;
+            }
+        })
+        .await
+        .expect("the relay request after a control frame was never accepted");
     }
 }

@@ -108,6 +108,30 @@ The metrics listener serves `GET /metrics` in Prometheus text format 0.0.4
 `404`, one request per connection. If the port is already in use the relay
 keeps serving without metrics and logs one `warn`.
 
+### WebSocket keepalive (hbbs and hbbr)
+
+Both binaries apply the same three knobs to their WebSocket listeners (`hbbs`
+`PORT+2`, `hbbr` `PORT+2`). They are read once at start-up; an unparseable or
+zero value falls back to the documented default with one `warn` line.
+
+| Variable | Default | Description |
+|---|---|---|
+| `WS_HANDSHAKE_TIMEOUT_MS` | `30000` | Deadline for completing the WebSocket upgrade. A connection that never upgrades is closed after this, which keeps the slowloris guard in front of the handshake. |
+| `WS_PING_INTERVAL_MS` | `15000` | How often an idle post-handshake WebSocket leg is probed with a ping. |
+| `WS_SILENCE_TIMEOUT_MS` | `30000` | A post-handshake WebSocket leg that sends nothing at all — not even a pong — for this long is closed. Any inbound frame, control frames included, resets the window. A value below twice `WS_PING_INTERVAL_MS` is raised to it. |
+
+An idle but alive leg is no longer closed after 30s
+([#704](https://github.com/rustdesk/rustdesk-server/issues/704)): it is pinged
+instead, so a client that answers the probes stays connected as long as it
+wants. A leg that stops answering is still dropped after
+`WS_SILENCE_TIMEOUT_MS`, so half-open connections do not pile up. Raw TCP legs
+keep their existing read deadlines, and a relay session still ends after 30s
+without traffic on either leg.
+
+A reverse proxy in front of the WebSocket port must not close idle connections
+before the server does (nginx: `proxy_read_timeout`); the server's pings keep
+such a proxy's own idle timer alive.
+
 ### Blocklists / blacklists (files, not env vars)
 
 `hbbr` reads two optional files from its working directory at start‑up:
