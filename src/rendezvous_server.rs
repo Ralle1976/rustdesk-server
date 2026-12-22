@@ -1630,6 +1630,42 @@ mod tests {
     }
 
     #[test]
+    fn bytes_codec_rejects_oversized_length_prefixes_and_accepts_valid_frames() {
+        use hbb_common::tokio_util::codec::{Decoder, Encoder};
+
+        let bound = DEFAULT_MAX_MESSAGE_KB << 10;
+        let issue_712_len = 0x3FC7_1C74usize; // 1_070_071_572 bytes
+        let issue_712_header = ((issue_712_len << 2) as u32 | 0x3).to_le_bytes();
+        assert_eq!(issue_712_header, [0xd3, 0x71, 0x1c, 0xff]);
+
+        for probe in [
+            issue_712_header.as_slice(),
+            b"GET / HTTP/1.1\r\n",
+            b"\xff\xfb\x1f\xff",
+        ] {
+            let mut codec = BytesCodec::new();
+            codec.set_max_packet_length(bound);
+            let mut buf = BytesMut::from(probe);
+            let err = codec.decode(&mut buf).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(buf.capacity() <= 1024, "unexpected allocation: {}", buf.capacity());
+        }
+
+        let mut msg = RendezvousMessage::new();
+        msg.set_test_nat_request(TestNatRequest {
+            serial: 42,
+            ..Default::default()
+        });
+        let encoded = msg.write_to_bytes().unwrap();
+        let mut codec = BytesCodec::new();
+        codec.set_max_packet_length(bound);
+        let mut wire = BytesMut::new();
+        codec.encode(Bytes::from(encoded.clone()), &mut wire).unwrap();
+        let decoded = codec.decode(&mut wire).unwrap().unwrap();
+        assert_eq!(&decoded[..], &encoded[..]);
+    }
+
+    #[test]
     fn forwarded_relay_request_omits_token_permissions_and_audit_context() {
         const KEYBOARD_ENABLED: u64 = 2;
         let addr = (Ipv4Addr::LOCALHOST, 12345).into();
