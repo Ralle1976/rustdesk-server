@@ -4,7 +4,7 @@ use hbb_common::{
         register_pk_response, rendezvous_message, RegisterPeer, RegisterPk, RendezvousMessage,
     },
     timeout,
-    tokio::net::UdpSocket,
+    tokio::net::{TcpStream, UdpSocket},
 };
 use sqlx::{Connection, Executor, SqliteConnection};
 use std::{
@@ -153,7 +153,10 @@ async fn start_hbbs() -> Server {
     panic!("hbbs did not start within three attempts; last startup log:\n{last_log}");
 }
 
-/// Readiness: hbbs answers a register_peer probe once the udp service is up.
+/// Readiness: the tcp punch-hole listener accepts and the udp service answers
+/// a register_peer probe. The tcp gate keeps the probe from reaching a closed
+/// udp port: on Windows that answer is an instant connection reset, which
+/// would spend the whole poll budget before hbbs is even listening.
 async fn wait_until_ready(server: &mut Server) -> bool {
     let probe_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let probe = register_peer_msg("readiness-probe");
@@ -161,18 +164,21 @@ async fn wait_until_ready(server: &mut Server) -> bool {
         if let Ok(Some(_)) = server.child.try_wait() {
             return false;
         }
-        probe_socket.send_to(&probe, server.addr).await.unwrap();
-        let mut buf = [0u8; 1024];
-        if let Ok(Ok((n, _))) = timeout(500, probe_socket.recv_from(&mut buf)).await {
-            if let Ok(parsed) = RendezvousMessage::parse_from_bytes(&buf[..n]) {
-                if matches!(
-                    parsed.union,
-                    Some(rendezvous_message::Union::RegisterPeerResponse(_))
-                ) {
-                    return true;
+        if TcpStream::connect(server.addr).await.is_ok() {
+            probe_socket.send_to(&probe, server.addr).await.unwrap();
+            let mut buf = [0u8; 1024];
+            if let Ok(Ok((n, _))) = timeout(500, probe_socket.recv_from(&mut buf)).await {
+                if let Ok(parsed) = RendezvousMessage::parse_from_bytes(&buf[..n]) {
+                    if matches!(
+                        parsed.union,
+                        Some(rendezvous_message::Union::RegisterPeerResponse(_))
+                    ) {
+                        return true;
+                    }
                 }
             }
         }
+        hbb_common::sleep(0.1).await;
     }
     false
 }
