@@ -25,7 +25,7 @@ async fn answer_in_background(
     read_timeout_ms: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        answer(server, || BODY.to_owned(), read_timeout_ms).await;
+        answer(server, || async { BODY.to_owned() }, read_timeout_ms).await;
     })
 }
 
@@ -116,7 +116,7 @@ fn connections_beyond_the_cap_are_closed_at_once() {
     runtime().block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, || BODY.to_owned()));
+        tokio::spawn(serve(listener, || async { BODY.to_owned() }));
         // The cap is exhausted by silent clients, which hold their permit
         // until the read deadline passes. Connections are accepted in order,
         // so the excess one is the one closed.

@@ -1,7 +1,6 @@
 //! The `rustdesk_hbbs_*` slice of the metrics endpoint (SPEC_WALL §2.4b,
 //! DESIGN.md): process-wide counters with low-cardinality labels only. No
 //! label ever carries a peer id, an address or key material.
-mod listener;
 #[cfg(test)]
 mod tests;
 
@@ -132,10 +131,12 @@ fn punch_result(msg: &RendezvousMessage) -> Option<PunchResult> {
 /// Starts the hbbs metrics endpoint: loopback-only on `HBBS_METRICS_PORT`
 /// (default 21121, `0` disables it), `HBBS_METRICS_BIND` overrides the address.
 pub(crate) async fn start_listener() {
-    listener::start(
+    crate::metrics_listener::start(
         "HBBS_METRICS_PORT",
         DEFAULT_METRICS_PORT,
         "HBBS_METRICS_BIND",
+        "hbbs",
+        || async { build_metrics() },
     )
     .await;
 }

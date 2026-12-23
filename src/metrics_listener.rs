@@ -1,6 +1,7 @@
-//! The metrics listener (SPEC_WALL §2.4), hardened like the relay's: bounded
-//! request head, bounded connections, read deadline, one request per
-//! connection. The exposition itself is rendered by the caller.
+//! The metrics listener shared by hbbs and hbbr (SPEC_WALL §2.4/§2.4b),
+//! hardened like the relay's: bounded request head, bounded connections, read
+//! deadline, one request per connection. The exposition itself is rendered by
+//! the caller, which is why the render step may be async.
 #[cfg(test)]
 mod tests;
 
@@ -14,6 +15,7 @@ use hbb_common::{
     },
 };
 use std::{
+    future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
 };
@@ -25,8 +27,17 @@ const METRICS_READ_TIMEOUT_MS: u64 = 10_000;
 /// Starts the listener named by `port_env` and `bind_env`: an unset or invalid
 /// value keeps its documented default, port `0` disables the endpoint and wins
 /// over the bind address. A bind failure is fail-soft, an auxiliary surface
-/// must never take hbbs down.
-pub(super) async fn start(port_env: &str, default_port: usize, bind_env: &str) {
+/// must never take the server down; `owner` names that server in the warn line.
+pub(crate) async fn start<F, Fut>(
+    port_env: &str,
+    default_port: usize,
+    bind_env: &str,
+    owner: &str,
+    render: F,
+) where
+    F: Fn() -> Fut + Copy + Send + 'static,
+    Fut: Future<Output = String> + Send + 'static,
+{
     let port = parse_port(
         port_env,
         crate::common::get_arg_opt(port_env).as_deref(),
@@ -45,10 +56,10 @@ pub(super) async fn start(port_env: &str, default_port: usize, bind_env: &str) {
     match TcpListener::bind(addr).await {
         Ok(listener) => {
             log::info!("Listening on tcp {addr} for metrics");
-            tokio::spawn(serve(listener, super::build_metrics));
+            tokio::spawn(serve(listener, render));
         }
         Err(err) => {
-            log::warn!("Metrics listener on {addr} failed: {err}; hbbs keeps serving without it")
+            log::warn!("Metrics listener on {addr} failed: {err}; {owner} keeps serving without it")
         }
     }
 }
@@ -81,7 +92,11 @@ fn parse_ip(name: &str, raw: Option<&str>, default: IpAddr) -> IpAddr {
     }
 }
 
-async fn serve(listener: TcpListener, render: fn() -> String) {
+async fn serve<F, Fut>(listener: TcpListener, render: F)
+where
+    F: Fn() -> Fut + Copy + Send + 'static,
+    Fut: Future<Output = String> + Send + 'static,
+{
     let permits = Arc::new(Semaphore::new(METRICS_MAX_CONNECTIONS));
     loop {
         match listener.accept().await {
@@ -103,12 +118,16 @@ async fn serve(listener: TcpListener, render: fn() -> String) {
     }
 }
 
-async fn answer(mut stream: TcpStream, render: fn() -> String, read_timeout_ms: u64) {
+async fn answer<F, Fut>(mut stream: TcpStream, render: F, read_timeout_ms: u64)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = String> + Send + 'static,
+{
     let Ok(Some(head)) = timeout(read_timeout_ms, read_head(&mut stream)).await else {
         return;
     };
     let response = if metrics_request(&head) {
-        let body = render();
+        let body = render().await;
         let mut response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()

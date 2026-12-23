@@ -24,7 +24,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::prelude::*,
     io::Error,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     sync::Arc,
 };
@@ -130,12 +130,6 @@ lazy_static::lazy_static! {
 const DEFAULT_HISTORY_CAPACITY: usize = 512;
 /// Default metrics port; loopback-only unless METRICS_BIND says otherwise.
 const DEFAULT_METRICS_PORT: usize = 21120;
-/// Request line + headers a metrics connection may send (SPEC_WALL §2.4).
-const METRICS_HEAD_MAX: usize = 2 << 10;
-/// Concurrent metrics connections; excess are closed immediately.
-const METRICS_MAX_CONNECTIONS: usize = 8;
-/// Read deadline for one metrics connection (SPEC_WALL §2.4).
-const METRICS_READ_TIMEOUT_MS: u64 = 10_000;
 
 /// Concurrent-pair cap per announced client ID; `0` disables the quota gate
 /// and keeps pair-ups upstream-unchanged (SPEC_WALL §2.1).
@@ -320,21 +314,6 @@ fn env_capacity(name: &str, default: usize) -> usize {
         Some(raw) => match raw.parse::<usize>() {
             Ok(v) if v <= 65535 => v,
             _ => {
-                log::warn!("Invalid {name}={raw}, falling back to the default {default}");
-                default
-            }
-        },
-    }
-}
-
-/// Parses one IP-address env knob; an invalid value falls back to the
-/// documented default with exactly one warn line (SPEC_WALL §2.1).
-fn env_ip(name: &str, default: IpAddr) -> IpAddr {
-    match crate::common::get_arg_opt(name) {
-        None => default,
-        Some(raw) => match raw.parse() {
-            Ok(ip) => ip,
-            Err(_) => {
                 log::warn!("Invalid {name}={raw}, falling back to the default {default}");
                 default
             }
@@ -553,94 +532,18 @@ async fn history_view(limit: usize) -> String {
     res
 }
 
-/// Starts the metrics listener described in SPEC_WALL §2.4. A bind failure is
-/// fail-soft: an auxiliary surface must never take the relay down.
+/// Starts the metrics listener described in SPEC_WALL §2.4 on the transport
+/// shared with hbbs. A bind failure is fail-soft: an auxiliary surface must
+/// never take the relay down.
 async fn start_metrics_listener() {
-    let port = env_capacity("METRICS_PORT", DEFAULT_METRICS_PORT);
-    if port == 0 {
-        log::info!("Metrics endpoint disabled (METRICS_PORT=0)");
-        return;
-    }
-    let bind = env_ip("METRICS_BIND", IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let addr = SocketAddr::new(bind, port as u16);
-    match TcpListener::bind(addr).await {
-        Ok(listener) => {
-            log::info!("Listening on tcp {} for metrics", addr);
-            tokio::spawn(metrics_loop(listener));
-        }
-        Err(err) => log::warn!(
-            "Metrics listener on {addr} failed: {err}; the relay keeps serving without it"
-        ),
-    }
-}
-
-async fn metrics_loop(listener: TcpListener) {
-    let permits = Arc::new(hbb_common::tokio::sync::Semaphore::new(
-        METRICS_MAX_CONNECTIONS,
-    ));
-    loop {
-        match listener.accept().await {
-            Ok((stream, _addr)) => match permits.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        handle_metrics_connection(stream).await;
-                    });
-                }
-                // Excess connections are closed immediately (SPEC_WALL §2.4).
-                Err(_) => drop(stream),
-            },
-            Err(err) => {
-                log::warn!("Metrics listener accept failed: {err}");
-                sleep(0.1).await;
-            }
-        }
-    }
-}
-
-async fn handle_metrics_connection(mut stream: TcpStream) {
-    let Ok(Some(head)) = timeout(METRICS_READ_TIMEOUT_MS, read_metrics_head(&mut stream)).await else {
-        return;
-    };
-    let response = if metrics_request(&head) {
-        let body = build_metrics().await;
-        let mut response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        response.extend_from_slice(body.as_bytes());
-        response
-    } else {
-        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-    };
-    let _ = timeout(METRICS_READ_TIMEOUT_MS, stream.write_all(&response)).await;
-    let _ = stream.shutdown().await;
-}
-
-/// Reads one request line plus headers, capped at `METRICS_HEAD_MAX` bytes.
-/// An incomplete head is closed by the caller's read deadline.
-async fn read_metrics_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut buf: Vec<u8> = Vec::with_capacity(256);
-    let mut chunk = [0u8; 256];
-    loop {
-        let n = stream.read(&mut chunk).await.ok()?;
-        if n == 0 || buf.len() >= METRICS_HEAD_MAX {
-            return None;
-        }
-        let room = METRICS_HEAD_MAX - buf.len();
-        buf.extend_from_slice(&chunk[..n.min(room)]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
-            return Some(buf);
-        }
-    }
-}
-
-/// Only `GET /metrics` is served; every other method/path is a 404.
-fn metrics_request(head: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(head);
-    let mut parts = text.lines().next().unwrap_or_default().split_whitespace();
-    parts.next() == Some("GET") && parts.next() == Some("/metrics")
+    crate::metrics_listener::start(
+        "METRICS_PORT",
+        DEFAULT_METRICS_PORT,
+        "METRICS_BIND",
+        "the relay",
+        || async { build_metrics().await },
+    )
+    .await;
 }
 
 fn escape_label(value: &str) -> String {
@@ -2124,15 +2027,6 @@ mod tests {
     }
 
     #[test]
-    fn only_get_metrics_is_served() {
-        assert!(metrics_request(b"GET /metrics HTTP/1.1\r\nHost: local\r\n\r\n"));
-        assert!(!metrics_request(b"POST /metrics HTTP/1.1\r\n\r\n"));
-        assert!(!metrics_request(b"GET / HTTP/1.1\r\n\r\n"));
-        assert!(!metrics_request(b"GET /metrics?x=1 HTTP/1.1\r\n\r\n"));
-        assert!(!metrics_request(b"garbage"));
-    }
-
-    #[test]
     fn invalid_env_values_fall_back_with_the_documented_default() {
         let name = "WAVE5_TEST_ENV_CAPACITY";
         std::env::remove_var(name);
@@ -2146,17 +2040,6 @@ mod tests {
         std::env::set_var(name, "abc");
         assert_eq!(env_capacity(name, 512), 512);
         std::env::remove_var(name);
-
-        let bind_name = "WAVE5_TEST_ENV_BIND";
-        let default: IpAddr = "127.0.0.1".parse().unwrap();
-        std::env::set_var(bind_name, "not-an-ip");
-        assert_eq!(env_ip(bind_name, default), default);
-        std::env::set_var(bind_name, "192.0.2.44");
-        assert_eq!(
-            env_ip(bind_name, default),
-            "192.0.2.44".parse::<IpAddr>().unwrap()
-        );
-        std::env::remove_var(bind_name);
     }
 }
 
