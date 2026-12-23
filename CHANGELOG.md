@@ -119,6 +119,11 @@ documented here, newest first.
   version check against the RustDesk update API and logs one `info` line;
   anything else (including `0`, `false` and unset) keeps upstream behaviour
   with the check enabled. The default is unchanged.
+- hbbs: the `rustdesk_hbbs_peers_online` gauge on the `GET /metrics` endpoint,
+  a label-free count of the peers the online-status query reports as online
+  (registered within the last 30 s, the built-in keep-alive peer excluded).
+  hbbs resamples the count once per second, so it lags a registration or a
+  timeout by at most one second.
 
 ### Changed
 

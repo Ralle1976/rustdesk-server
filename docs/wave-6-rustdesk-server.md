@@ -122,8 +122,8 @@ cost 30 s of wall clock per run.
 
 1. ~~Merge the hbbr and hbbs listeners into one shared transport.~~ Done in
    slice 2.
-2. Gauges once they have a definition that identifies nobody, for example
-   peers currently online.
+2. ~~Gauges once they have a definition that identifies nobody, for example
+   peers currently online.~~ The `peers_online` gauge landed in slice 4.
 3. The `offline` outcome is covered through the database-fallback path (slice
    2); a live registration timing out after 30 s is still uncovered.
 4. hbbs posts a version-check request to the RustDesk update API at start-up
@@ -162,3 +162,89 @@ for upstream hunks.
 The gauge is documented here as deferred so a follow-up slice can pick it up
 with a clean design decision on how to expose the `PeerMap` to the metrics
 renderer.
+
+## Slice 4 — the `peers_online` gauge & the update-check smoke test
+
+Run on `fleet/job-mxzkdl0n-dedbb8` on 2026-12-23, fork-local like the previous
+slices.
+
+### Follow-up #2: `rustdesk_hbbs_peers_online` (done)
+
+A label-free gauge with the definition of the online-status query: the number
+of peers hbbs holds in memory whose `last_reg_time` is younger than
+`REG_TIMEOUT` (30 s), the built-in `test_hbbs` peer excluded. It is a count and
+nothing else; no peer id, address or key material reaches the exposition.
+
+**Getting the value to the endpoint.** Slice 3 deferred the gauge because the
+shared listener renders through a `'static` closure that cannot reach the
+`PeerMap`. The closure now reads a process-wide atomic in `src/metrics/mod.rs`
+(`metrics::set_peers_online`) that hbbs feeds. `src/metrics_listener.rs`,
+`hbbr` and the listener's signature are unchanged.
+
+**Resampled, not tracked.** Three designs were weighed:
+
+| Design | Verdict |
+|---|---|
+| Count at scrape time | Exact, but the render closure has to own the peer map. It must be `Copy`, so it takes a global handle or a leaked `Box`, plus a lock pass per scrape and a dependency from `metrics` on `peer`. Rejected. |
+| Count up on `RegisterPk`, down on timeout | A registration ages out without an event: hbbs never evicts a peer from the map, so the decrement needs a periodic sweep anyway, and the two writers can overwrite each other with a stale count. Rejected. |
+| Resample once per second | One task, one writer, covers a registration and a timeout alike. Chosen. |
+
+`sample_peers_online` in `src/rendezvous_server.rs` calls
+`PeerMap::count_registered_within(REG_TIMEOUT, SELF_TEST_PEER_ID)` every
+second. That method evaluates the same `elapsed < REG_TIMEOUT` expression as
+`handle_online_request`, and the timeout stays defined once.
+
+What the cadence costs: the gauge lags a registration or a timeout by at most
+one second on a 30-second window, and a peer that is online for less than one
+interval between two samples is never seen. The pass takes the peer map's read
+lock and, while holding it, each peer's read lock, in the order map → peer. No
+code path takes the two the other way round, so the pass cannot deadlock. The
+sampler also runs when the endpoint is disabled (`HBBS_METRICS_PORT=0`); its
+work is one lock pass per second.
+
+### `DISABLE_UPDATE_CHECK=1` smoke test
+
+Slice 3 covered the knob with a unit test on the parsing only.
+`update_check_opt_out_starts_clean` starts the real binary with the knob,
+requires the `Update check disabled via DISABLE_UPDATE_CHECK` line in its log
+and an answered `RegisterPeer`. It needs no network.
+
+### Plan reflection
+
+- **Adopted:** a stored count instead of a `PeerMap` handle in the render
+  closure; `AtomicU64` like every other series in the module instead of the
+  suggested `AtomicUsize`; one writer instead of a registration hook plus a
+  sweep; `write_counter` generalised to `write_metric(kind)` so the gauge does
+  not duplicate the exposition format.
+- **Accepted:** the gauge is at most one second stale. The tests wait for a
+  sample where the tick's phase is unknown, and the expired-peer check waits
+  one interval before it scrapes.
+- **Changed after the blind-spot pass:** the existing exact-value tests would
+  have gone flaky on the gauge's sampling phase, so each of them waits for the
+  gauge before it compares. The SPEC_WALL, environment-variable and acceptance
+  tables enumerate the series, so they were updated with the code.
+
+### Verification
+
+| Command | Observed result |
+|---|---|
+| `cargo test --locked --all-features` (native Linux, cargo 1.95.0) | **101 passed, 0 failed** (98 before the slice): 32 hbbs lib unit, 44 hbbr unit, 25 real-binary integration (3 new: 1 unit, 2 endpoint) |
+| The two hbbs metrics integration binaries, repeated 8× | green every time (64 test runs) |
+| `cargo clippy --locked --all-features --all-targets` (cargo 1.95.0) | exits 0; 95 findings on `master` and 95 on the branch, none new, compared on a `master` worktree |
+| Mutation check: the time condition removed from `count_registered_within` | the read-back peer counts as online and its test goes red; restored byte-identical |
+| Zero-leak scan of the slice diff | clean: `127.0.0.1` is the only address, no secrets, no absolute local paths, no private IPs or hostnames, no AI artifacts |
+
+Honest notes:
+
+- `rendezvous_server.rs` is not split, as in slice 1: a split would rewrite the
+  upstream hunks this fork keeps intact. It takes 17 lines here, all outside
+  those hunks.
+- Excluding `test_hbbs` by id is defensive. That peer never registers a key, so
+  it never enters the map; the 2.5 s idle assertion shows the gauge stays `0`
+  and would also pass without the exclusion.
+- A live registration ageing past 30 s is still not exercised, for the gauge as
+  for the `offline` outcome. The read-back peer covers the same branch without
+  the wait, which the mutation check confirms.
+- The other real-binary tests still start hbbs with the update check enabled,
+  so each start posts to the RustDesk update API (pre-existing). A follow-up
+  can default the test harness to `DISABLE_UPDATE_CHECK=1`.

@@ -45,13 +45,14 @@ pub async fn wait_for_sample(addr: SocketAddr, series: &str, expected: u64) {
 }
 
 /// Every series of the exposition, in order.
-pub fn all_series() -> [String; 12] {
+pub fn all_series() -> [String; 13] {
     [
         format!(
             "rustdesk_build_info{{version=\"{}\"}}",
             env!("CARGO_PKG_VERSION")
         ),
         "rustdesk_hbbs_online_requests_total".to_owned(),
+        "rustdesk_hbbs_peers_online".to_owned(),
         labelled(PUNCH, "punch"),
         labelled(PUNCH, "fetch_local_addr"),
         labelled(PUNCH, "id_not_exist"),

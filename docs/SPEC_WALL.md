@@ -225,6 +225,7 @@ connections, `GET /metrics` only).
 | `rustdesk_hbbs_punch_requests_total` | counter | a `PunchHoleRequest` is answered; `result` is the reply hbbs sends: `punch`, `fetch_local_addr`, `id_not_exist`, `offline`, `license_mismatch` |
 | `rustdesk_hbbs_relay_requests_total` | counter | a `RequestRelay` arrives; `result` is `forwarded` (passed on to the registered peer), `not_found` or `invalid_uuid` |
 | `rustdesk_hbbs_online_requests_total` | counter | an `OnlineRequest` is answered on the NAT test port; once per request, however many peers it asks about |
+| `rustdesk_hbbs_peers_online` | gauge | the number of peers hbbs holds in memory whose last registration is younger than the registration timeout (30 s), which is what the online-status query reports as online; the built-in keep-alive peer is excluded; resampled once per second; no labels |
 | `rustdesk_build_info{version="…"}` | gauge | constant `1`, labels: version only |
 
 **Label discipline (re-passed for this slice):** §2.4 allows no label but
@@ -234,13 +235,12 @@ id, address or key material. `LICENSE_OVERUSE` is defined by the protocol but
 never sent by hbbs, so it has no series. Any further label re-passes this
 rule.
 
-**Scope decisions:** counters only. The peer map has no size bound, so
-per-peer series would be a cardinality hole; gauges such as peers online are
-a follow-up that needs a definition identifying nobody. The listener is a
-second copy of the relay's transport rules, kept in `src/metrics/` inside
-hbbs rather than in `src/common/`, so the upstream hunks (#758/#764/#765)
-stay untouched and cherry-picks stay clean. Merging both listeners into one
-shared transport is a follow-up.
+**Scope decisions:** counters plus one label-free gauge. The peer map has no
+size bound, so per-peer series would be a cardinality hole; the gauge that
+followed, `rustdesk_hbbs_peers_online` (Wave 6 slice 4), is a bare count that
+identifies nobody. The listener rules stay outside `src/common/` and outside
+the upstream hunks (#758/#764/#765), so cherry-picks stay clean; since slice 2
+hbbs and hbbr share them in `src/metrics_listener.rs`.
 
 ### 2.5 Tier map
 

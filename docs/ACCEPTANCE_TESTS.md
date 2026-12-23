@@ -74,12 +74,12 @@ metrics, while denial `warn` lines are rate-limited per pair id (SPEC_WALL
 
 The listener rules of M1–M4 and M8–M10, asserted on hbbs; the counter
 semantics are specified in SPEC_WALL §2.4b. Every counter test compares the
-complete twelve-value exposition, so a request that lands in two series or in
+complete thirteen-value exposition, so a request that lands in two series or in
 none fails it.
 
 | # | Check | Observable result |
 |---|---|---|
-| HM1 | `GET /metrics` on a fresh hbbs | HTTP `200`, `Content-Type: text/plain; version=0.0.4`, `Content-Length` equal to the body length, LF-terminated with a final LF; the twelve series of SPEC_WALL §2.4b in exposition order, each metric with HELP and TYPE lines; every counter `0`; `rustdesk_build_info{version="<crate version>"} 1` |
+| HM1 | `GET /metrics` on a fresh hbbs | HTTP `200`, `Content-Type: text/plain; version=0.0.4`, `Content-Length` equal to the body length, LF-terminated with a final LF; the thirteen series of SPEC_WALL §2.4b in exposition order, each metric with HELP and TYPE lines; every counter and the gauge `0`; `rustdesk_build_info{version="<crate version>"} 1` |
 | HM2 | `POST /metrics` | `404`, socket closes |
 | HM3 | Default configuration | listener on loopback only; a connect to the host's non-loopback address is refused; log line `Listening on tcp 127.0.0.1:<port> for metrics` |
 | HM4 | `HBBS_METRICS_PORT=0` | no listener; hbbs still answers peers; log line `Metrics endpoint disabled (HBBS_METRICS_PORT=0)` |
@@ -92,6 +92,7 @@ none fails it.
 | HM11 | `OnlineRequest` for a registered peer | `online_requests_total 1`; the peer's state bit is set |
 | HM12 | Labels | only `version` and `result`; every `result` value is one of the eight declared values (unit test over the exposition) |
 | HM13 | Every counted event | each counter call advances exactly its own series; a `LICENSE_OVERUSE` reply and a non-reply message are not punch results (unit test) |
+| HM14 | A peer registers its key over UDP; the server idle with only its keep-alive; a peer the restarted server reads back from the database | fresh hbbs: `peers_online 0`; after the registration `1`, within one sampling interval; `0` while only the keep-alive registers; `0` for the read-back peer, which sits in memory with an expired registration; `# TYPE rustdesk_hbbs_peers_online gauge`, no labels |
 
 ## H — session history
 
@@ -281,6 +282,11 @@ Evidence (check id → asserted in):
   (HM9 wrong key and LAN punch; HM10 `forwarded`)
 - HM12, HM13 — `metrics::tests`; the listener rules of M8–M10 —
   `metrics::listener::tests`
+- HM14 — `hbbs_metrics_endpoint::peers_online_follows_the_key_registration`
+  (fresh and registered), `hbbs_metrics_counters::requests_land_in_exactly_one_series`
+  (keep-alive only) and `hbbs_metrics_counters::a_peer_the_restarted_server_does_not_hold_is_offline`
+  (read back with an expired registration); the gauge type and its last-count
+  semantics — `metrics::tests::peers_online_shows_the_last_count`
 
 Honest notes:
 

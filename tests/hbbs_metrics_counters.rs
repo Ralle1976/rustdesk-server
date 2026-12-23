@@ -34,8 +34,8 @@ fn requests_land_in_exactly_one_series() {
         hbb_common::sleep(2.5).await;
         assert_eq!(
             values(&scrape(metrics).await),
-            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            "keep-alive registrations leaked into the counter"
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "keep-alive registrations leaked into a counter or into peers_online"
         );
 
         // A peer enters the server's memory with its key, not with a plain
@@ -97,10 +97,12 @@ fn requests_land_in_exactly_one_series() {
         .await;
         wait_for_sample(metrics, &labelled(RELAY, "not_found"), 1).await;
         wait_for_sample(metrics, &labelled(RELAY, "invalid_uuid"), 1).await;
+        // The gauge is resampled once per second.
+        wait_for_sample(metrics, "rustdesk_hbbs_peers_online", 1).await;
 
         let body = scrape(metrics).await;
         assert_eq!(series(&body), all_series());
-        assert_eq!(values(&body), [1, 1, 0, 1, 1, 0, 0, 1, 2, 0, 1, 1]);
+        assert_eq!(values(&body), [1, 1, 1, 0, 1, 1, 0, 0, 1, 2, 0, 1, 1]);
     });
 }
 
@@ -150,17 +152,20 @@ fn punch_and_relay_outcomes_for_a_peer_on_another_address() {
             Some(rendezvous_message::Union::RequestRelay(_))
         ));
         wait_for_sample(metrics, &labelled(RELAY, "forwarded"), 1).await;
+        // The gauge is resampled once per second.
+        wait_for_sample(metrics, "rustdesk_hbbs_peers_online", 1).await;
 
         let body = scrape(metrics).await;
         assert_eq!(series(&body), all_series());
-        assert_eq!(values(&body), [1, 0, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0]);
+        assert_eq!(values(&body), [1, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0]);
     });
 }
 
 /// The `offline` outcome, reached without waiting out the 30 s registration
 /// timeout: a peer the restarted server no longer holds in memory is read back
 /// from the database with an already expired registration time, so the same
-/// branch that times out a live registration answers it.
+/// branch that times out a live registration answers it. The `peers_online`
+/// gauge agrees: that peer is in memory and not online.
 #[test]
 fn a_peer_the_restarted_server_does_not_hold_is_offline() {
     runtime().block_on(async {
@@ -192,9 +197,12 @@ fn a_peer_the_restarted_server_does_not_hold_is_offline() {
             other => panic!("unexpected reply to the punch-hole request: {other:?}"),
         }
 
+        // The lookup put the peer back into memory; one sampling interval
+        // later the gauge has seen it.
+        hbb_common::sleep(1.5).await;
         let metrics = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), metrics_port);
         let body = scrape(metrics).await;
         assert_eq!(series(&body), all_series());
-        assert_eq!(values(&body), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(values(&body), [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     });
 }

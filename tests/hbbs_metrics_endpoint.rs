@@ -1,6 +1,7 @@
 //! Real-binary proof of the hbbs metrics endpoint itself (SPEC_WALL §2.4):
 //! text format 0.0.4 on loopback by default, the bind override, opt-out, and
-//! a bind failure that never takes hbbs down.
+//! a bind failure that never takes hbbs down. Plus the `peers_online` gauge
+//! and the start-up smoke of the `DISABLE_UPDATE_CHECK` opt-out.
 mod common;
 #[path = "common/exposition.rs"]
 mod exposition;
@@ -16,10 +17,10 @@ use hbb_common::{
 };
 use hbbs::*;
 use protocol::*;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// The exposition of a freshly started server: nothing counted yet.
-const FRESH: [u64; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const FRESH: [u64; 13] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 #[test]
 fn exposition_is_text_format_004_on_loopback_by_default() {
@@ -41,6 +42,7 @@ fn exposition_is_text_format_004_on_loopback_by_default() {
         for (name, kind) in [
             ("rustdesk_build_info", "gauge"),
             ("rustdesk_hbbs_online_requests_total", "counter"),
+            ("rustdesk_hbbs_peers_online", "gauge"),
             ("rustdesk_hbbs_punch_requests_total", "counter"),
             ("rustdesk_hbbs_register_peer_total", "counter"),
             ("rustdesk_hbbs_register_pk_total", "counter"),
@@ -113,6 +115,50 @@ fn endpoint_is_opt_out_and_never_takes_hbbs_down() {
         // hbbs still answers peers after the failed bind.
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let reply = udp_roundtrip(&peer, blocked.addr(), &register_peer("still-serving")).await;
+        assert!(matches!(
+            reply.union,
+            Some(rendezvous_message::Union::RegisterPeerResponse(_))
+        ));
+    });
+}
+
+/// `rustdesk_hbbs_peers_online` is a bare count with the definition of the
+/// online-status query: a peer is online once it registered its key.
+#[test]
+fn peers_online_follows_the_key_registration() {
+    runtime().block_on(async {
+        let metrics_port = common::free_loopback_port();
+        let server = start_hbbs(
+            &[("HBBS_METRICS_PORT", &metrics_port.to_string())],
+            Some(KEY),
+        )
+        .await;
+        let metrics = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), metrics_port);
+        assert_eq!(values(&scrape(metrics).await), FRESH);
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        register_pk_ok(&peer, server.addr(), "onlinepeer1").await;
+        // The count is resampled once per second, so it is waited for.
+        wait_for_sample(metrics, "rustdesk_hbbs_peers_online", 1).await;
+        let body = scrape(metrics).await;
+        assert_eq!(series(&body), all_series());
+        assert_eq!(values(&body), [1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+    });
+}
+
+/// `DISABLE_UPDATE_CHECK=1`: hbbs logs the opt-out at start-up and serves
+/// peers as usual.
+#[test]
+fn update_check_opt_out_starts_clean() {
+    runtime().block_on(async {
+        let server = start_hbbs(
+            &[("DISABLE_UPDATE_CHECK", "1"), ("HBBS_METRICS_PORT", "0")],
+            None,
+        )
+        .await;
+        wait_for_log(&server, "Update check disabled via DISABLE_UPDATE_CHECK").await;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reply = udp_roundtrip(&peer, server.addr(), &register_peer("update-free")).await;
         assert!(matches!(
             reply.union,
             Some(rendezvous_message::Union::RegisterPeerResponse(_))

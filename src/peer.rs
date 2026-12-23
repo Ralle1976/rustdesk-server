@@ -178,4 +178,19 @@ impl PeerMap {
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)
     }
+
+    /// Peers held in memory whose registration is younger than `max_age_ms`,
+    /// the condition of the online-status query; `except` is never counted.
+    #[inline]
+    pub(crate) async fn count_registered_within(&self, max_age_ms: i64, except: &str) -> usize {
+        let map = self.map.read().await;
+        let mut count = 0;
+        for (id, peer) in map.iter() {
+            let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
+            if id.as_str() != except && elapsed < max_age_ms {
+                count += 1;
+            }
+        }
+        count
+    }
 }

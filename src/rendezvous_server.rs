@@ -49,6 +49,9 @@ enum Data {
 }
 
 const REG_TIMEOUT: i64 = 30_000;
+// A registration ages out without an event of its own, so the peers-online
+// gauge is resampled rather than tracked. This is how stale it may get.
+const PEERS_ONLINE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
@@ -272,6 +275,7 @@ impl RendezvousServer {
         );
         log::info!("Listening on websocket {}", listener3.local_addr()?);
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
+        tokio::spawn(sample_peers_online(rs.pm.clone()));
         crate::metrics::start_listener().await;
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
@@ -1482,6 +1486,19 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     let rs = std::mem::take(&mut *rs.lock().await);
     if !rs.is_empty() {
         tx.send(Data::RelayServers(rs)).ok();
+    }
+}
+
+/// Keeps `rustdesk_hbbs_peers_online` at the count of the online-status
+/// query: registered within `REG_TIMEOUT`, the keep-alive peer excluded.
+async fn sample_peers_online(pm: PeerMap) {
+    let mut timer = interval(PEERS_ONLINE_SAMPLE_INTERVAL);
+    loop {
+        timer.tick().await;
+        crate::metrics::set_peers_online(
+            pm.count_registered_within(REG_TIMEOUT, crate::metrics::SELF_TEST_PEER_ID)
+                .await,
+        );
     }
 }
 

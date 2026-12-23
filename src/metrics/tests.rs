@@ -102,6 +102,16 @@ fn unrelated_replies_are_not_punch_results() {
     }
 }
 
+/// A gauge, not a counter: the exposition shows the count handed over last,
+/// even when it is lower than the one before.
+#[test]
+fn peers_online_shows_the_last_count() {
+    set_peers_online(7);
+    assert!(build_metrics().contains("rustdesk_hbbs_peers_online 7\n"));
+    set_peers_online(0);
+    assert!(build_metrics().contains("rustdesk_hbbs_peers_online 0\n"));
+}
+
 #[test]
 fn exposition_is_complete_and_label_disciplined() {
     let body = build_metrics();
@@ -109,6 +119,7 @@ fn exposition_is_complete_and_label_disciplined() {
     for (name, kind) in [
         ("rustdesk_build_info", "gauge"),
         ("rustdesk_hbbs_online_requests_total", "counter"),
+        ("rustdesk_hbbs_peers_online", "gauge"),
         ("rustdesk_hbbs_punch_requests_total", "counter"),
         ("rustdesk_hbbs_register_peer_total", "counter"),
         ("rustdesk_hbbs_register_pk_total", "counter"),
@@ -131,8 +142,8 @@ fn exposition_is_complete_and_label_disciplined() {
         .lines()
         .filter(|line| line.starts_with("rustdesk_"))
         .collect::<Vec<_>>();
-    // build_info, four plain counters and the two labelled families.
-    assert_eq!(samples.len(), 12);
+    // build_info, the gauge, four plain counters and the two labelled families.
+    assert_eq!(samples.len(), 13);
     for line in &samples {
         // Exactly `<series> <value>`: no timestamp.
         assert!(line.split_whitespace().count() == 2, "{line}");

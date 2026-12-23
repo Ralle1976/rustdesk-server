@@ -74,6 +74,7 @@ keeps serving without metrics and logs one `warn`.
 | `rustdesk_hbbs_punch_requests_total{result}` | counter | Punch‑hole requests by the outcome of the reply: `punch`, `fetch_local_addr`, `id_not_exist`, `offline`, `license_mismatch`. |
 | `rustdesk_hbbs_relay_requests_total{result}` | counter | Relay requests by their outcome: `forwarded` (passed on to the registered peer), `not_found`, `invalid_uuid`. |
 | `rustdesk_hbbs_online_requests_total` | counter | Online‑status lookups received on the NAT type test port, one per request however many peers it asks about. |
+| `rustdesk_hbbs_peers_online` | gauge | Number of peers whose last registration is within the registration timeout (30 s): the peers the online‑status query reports as online. The server's own keep‑alive peer is not counted. Resampled once per second, so a registration or a timeout shows up within one second. No labels. |
 | `rustdesk_build_info{version}` | gauge | Constant `1`, label: version only. |
 
 `version` and the fixed‑value `result` are the only labels: no label carries a
