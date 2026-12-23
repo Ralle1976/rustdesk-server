@@ -247,4 +247,38 @@ Honest notes:
   the wait, which the mutation check confirms.
 - The other real-binary tests still start hbbs with the update check enabled,
   so each start posts to the RustDesk update API (pre-existing). A follow-up
-  can default the test harness to `DISABLE_UPDATE_CHECK=1`.
+  can default the test harness to `DISABLE_UPDATE_CHECK=1`. Closed in slice 5.
+
+## Slice 5 — the test harness starts offline & wave wrap-up
+
+Run on `fleet/job-mxzmi7nx-1abe16` on 2026-12-23, fork-local like the previous
+slices.
+
+### The harness defaults to `DISABLE_UPDATE_CHECK=1`
+
+`spawn_hbbs` in `tests/common/hbbs.rs` sets `DISABLE_UPDATE_CHECK=1` before a
+test's `envs` are applied, so every spawned `hbbs` skips the start-up version
+check against the RustDesk update API unless a test passes the variable
+itself — the explicit `envs` entry wins over the default, which the slice 4
+smoke test, the one call site that names the variable, keeps exercising. No
+test needs the check enabled, so no call site changed.
+
+### Wave 6 wrap-up
+
+| Slice | Result |
+|---|---|
+| 1 | `rustdesk_hbbs_*` counters on a loopback `GET /metrics` (`HBBS_METRICS_PORT` / `HBBS_METRICS_BIND`) plus the real-binary test harness for hbbs |
+| 2 | One shared listener transport (`src/metrics_listener.rs`) for hbbs and hbbr; real-binary coverage of the `offline` punch-hole outcome |
+| 3 | `DISABLE_UPDATE_CHECK=1|true|yes` opt-out for the start-up and daily version check; `peers_online` gauge deferred |
+| 4 | `rustdesk_hbbs_peers_online` gauge (atomic, resampled once per second); update-check smoke test |
+| 5 | The test harness starts hbbs offline by default; running the integration suite posts no external requests |
+
+Wave 6 stayed fork-local throughout: nothing was opened, commented or pushed
+on `rustdesk/rustdesk-server`, and no slice merged itself to `master`.
+
+### Verification
+
+| Command | Observed result |
+|---|---|
+| `cargo test --locked --all-features` | **101 passed, 0 failed** (unchanged count: the slice adds no test, it removes one external request per spawned server) |
+| Zero-leak scan of the slice diff | clean: no secrets, no absolute local paths, no private IPs or hostnames |

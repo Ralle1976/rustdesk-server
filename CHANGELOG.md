@@ -127,6 +127,13 @@ documented here, newest first.
 
 ### Changed
 
+- The integration test harness starts every spawned `hbbs` with
+  `DISABLE_UPDATE_CHECK=1` unless a test sets the variable itself, so running
+  the test suite posts no version-check requests to the RustDesk update API.
+  This closes the Wave 6 hygiene list: hbbs metrics on a loopback
+  `GET /metrics` and the shared listener transport (slices 1–2), the
+  update-check opt-out and the `peers_online` gauge (slices 3–4), and the
+  offline harness default (slice 5).
 - hbbs and hbbr serve their `GET /metrics` endpoint from one shared listener
   transport (`src/metrics_listener.rs`) instead of two copies of the same
   hardening rules. No behaviour change: the ports, the `METRICS_*` and

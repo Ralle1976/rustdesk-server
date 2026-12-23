@@ -105,7 +105,10 @@ async fn spawn_hbbs(dir: &Path, envs: &[(&str, &str)], key: Option<&str>) -> Ser
     command
         .arg("-p")
         .arg(port.to_string())
-        .env("DB_URL", &db_path);
+        .env("DB_URL", &db_path)
+        // No test run should post to the external RustDesk update API; a test
+        // that needs the check can pass DISABLE_UPDATE_CHECK in `envs`.
+        .env("DISABLE_UPDATE_CHECK", "1");
     if let Some(key) = key {
         command.arg("-k").arg(key);
     }
