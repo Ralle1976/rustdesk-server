@@ -115,6 +115,10 @@ documented here, newest first.
   session is signalled and torn down on both legs; a leg that is still waiting
   is dropped. The command answers `true`/`false`, so an unknown pair id is
   reported instead of silently ignored.
+- hbbs: `DISABLE_UPDATE_CHECK=1|true|yes` switches off the start-up and daily
+  version check against the RustDesk update API and logs one `info` line;
+  anything else (including `0`, `false` and unset) keeps upstream behaviour
+  with the check enabled. The default is unchanged.
 
 ### Changed
 

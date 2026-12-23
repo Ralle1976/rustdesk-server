@@ -128,4 +128,37 @@ cost 30 s of wall clock per run.
    2); a live registration timing out after 30 s is still uncovered.
 4. hbbs posts a version-check request to the RustDesk update API at start-up
    and daily (`src/common/updates.rs`, upstream behaviour) and has no knob
-   to switch it off.
+   to switch it off. Closed in slice 3 via `DISABLE_UPDATE_CHECK`.
+
+## Slice 3 — update-check opt-out & deferred peers_online gauge
+
+Run on `fleet/job-mxzi8hdc-f5522c` on 2026-12-23, fork-local like the previous
+slices.
+
+### Follow-up #4: `DISABLE_UPDATE_CHECK` opt-out (done)
+
+`hbbs` posts a version-check request to the RustDesk update API at start-up
+and once per day (`src/common/updates.rs`). There was no knob to switch it off.
+`DISABLE_UPDATE_CHECK=1|true|yes` (case-insensitive) now skips the check entirely
+and logs one `info` line at start-up. Anything else — including `0`, `false`
+and unset — keeps upstream behaviour (check enabled). The default is
+unchanged, so existing deployments are unaffected.
+
+A unit test covers the parsing: `1`/`true`/`yes` → disabled, `0`/`false`/`""`/
+unset → enabled.
+
+### Follow-up #2: `rustdesk_hbbs_peers_online` gauge (deferred)
+
+A label-free, numeric gauge for the currently online peers (exactly the
+`elapsed < REG_TIMEOUT` definition used by the online-status query) could not
+be added in this slice without touching the shared metrics listener
+(`src/metrics_listener.rs`, shared with `hbbr`): the exposition is rendered by
+a `'static` `Fn() -> Fut` closure that has no access to the `PeerMap` living in
+`RendezvousServer`. Feeding it a live peer count would require either changing
+the listener's render signature (a breaking change for `hbbr`) or holding a
+global `PeerMap` handle — both are larger than a small, focused diff and risky
+for upstream hunks.
+
+The gauge is documented here as deferred so a follow-up slice can pick it up
+with a clean design decision on how to expose the `PeerMap` to the metrics
+renderer.

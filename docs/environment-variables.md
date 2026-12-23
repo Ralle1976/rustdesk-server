@@ -50,6 +50,7 @@ in the inherited process environment.
 | `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Size of the SQLite connection pool. |
 | `MAX_PUNCH_REQUESTS` 🅴 | *(none)* | `100000` | Number of punch-request records kept in memory for the `punch-requests` [console](#runtime-console) command; the oldest is dropped when full. `0` disables recording. |
 | `MAX_MESSAGE_KB` 🅴 | *(none)* | `64` | Largest message, in KiB, that `hbbs` accepts on its TCP and WebSocket listeners; a connection that sends a bigger one is dropped. Capped at `65536`. The default fits an online-status query for about 5000 standard 9–10 digit IDs, fewer with long custom IDs; a client whose query is too big shows no online status. |
+| `DISABLE_UPDATE_CHECK` 🅴 | *(none)* | unset (check enabled) | `1` / `true` / `yes` (case-insensitive) switches off the start-up and daily version check against the RustDesk update API and logs one `info` line at start-up. Anything else — including `0`, `false` and unset — keeps upstream behaviour (check enabled). |
 | `HBBS_METRICS_PORT` 🅴 | *(none)* | `21121` | Port of the read‑only metrics listener, which serves `GET /metrics` in Prometheus text format 0.0.4. `0` disables the listener regardless of `HBBS_METRICS_BIND`. An unparseable or out‑of‑range value falls back to `21121`. |
 | `HBBS_METRICS_BIND` 🅴 | *(none)* | `127.0.0.1` | Bind address of the metrics listener. The default keeps it loopback‑only; widening it is an explicit operator decision — put a reverse proxy with authentication in front. An unparseable value falls back to loopback. |
 
