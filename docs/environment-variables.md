@@ -50,11 +50,34 @@ in the inherited process environment.
 | `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Size of the SQLite connection pool. |
 | `MAX_PUNCH_REQUESTS` 🅴 | *(none)* | `100000` | Number of punch-request records kept in memory for the `punch-requests` [console](#runtime-console) command; the oldest is dropped when full. `0` disables recording. |
 | `MAX_MESSAGE_KB` 🅴 | *(none)* | `64` | Largest message, in KiB, that `hbbs` accepts on its TCP and WebSocket listeners; a connection that sends a bigger one is dropped. Capped at `65536`. The default fits an online-status query for about 5000 standard 9–10 digit IDs, fewer with long custom IDs; a client whose query is too big shows no online status. |
+| `HBBS_METRICS_PORT` 🅴 | *(none)* | `21121` | Port of the read‑only metrics listener, which serves `GET /metrics` in Prometheus text format 0.0.4. `0` disables the listener regardless of `HBBS_METRICS_BIND`. An unparseable or out‑of‑range value falls back to `21121`. |
+| `HBBS_METRICS_BIND` 🅴 | *(none)* | `127.0.0.1` | Bind address of the metrics listener. The default keeps it loopback‑only; widening it is an explicit operator decision — put a reverse proxy with authentication in front. An unparseable value falls back to loopback. |
 
 🅴 = set through the inherited process environment.
 
 > `PORT_FOR_API` / `KEY_FOR_API` are only used by RustDesk Server **Pro** and its
 > API; they have no effect in the open‑source server.
+
+### hbbs metrics
+
+The metrics knobs are read once at start‑up and have no CLI flag. The listener
+follows the `hbbr` conventions: `GET /metrics` in Prometheus text format 0.0.4
+(`Content-Type: text/plain; version=0.0.4`), one request per connection, and
+every other method or path gets a `404`. If the port is already in use `hbbs`
+keeps serving without metrics and logs one `warn`.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `rustdesk_hbbs_register_peer_total` | counter | `RegisterPeer` messages accepted over UDP. The server's own keep‑alive registration, sent once per second, is not counted. |
+| `rustdesk_hbbs_register_pk_total` | counter | `RegisterPk` requests received over UDP and over TCP. |
+| `rustdesk_hbbs_punch_requests_total{result}` | counter | Punch‑hole requests by the outcome of the reply: `punch`, `fetch_local_addr`, `id_not_exist`, `offline`, `license_mismatch`. |
+| `rustdesk_hbbs_relay_requests_total{result}` | counter | Relay requests by their outcome: `forwarded` (passed on to the registered peer), `not_found`, `invalid_uuid`. |
+| `rustdesk_hbbs_online_requests_total` | counter | Online‑status lookups received on the NAT type test port, one per request however many peers it asks about. |
+| `rustdesk_build_info{version}` | gauge | Constant `1`, label: version only. |
+
+`version` and the fixed‑value `result` are the only labels: no label carries a
+peer ID, an IP address or key material. Counters reset to `0` when `hbbs`
+restarts.
 
 ---
 
@@ -309,6 +332,8 @@ ExecStart=/usr/bin/hbbs
 | 21117 | TCP | hbbr | Relay (`hbbr PORT`) |
 | 21118 | TCP | hbbs | WebSocket rendezvous (`PORT+2`) |
 | 21119 | TCP | hbbr | WebSocket relay (`hbbr PORT+2`) |
+| 21120 | TCP | hbbr | Metrics (`METRICS_PORT`), loopback only by default — no firewall opening needed |
+| 21121 | TCP | hbbs | Metrics (`HBBS_METRICS_PORT`), loopback only by default — no firewall opening needed |
 
 Ports 21118/21119 are only needed for the web client; you can omit them
 otherwise.

@@ -55,6 +55,14 @@ documented here, newest first.
 
 ### Added
 
+- hbbs: a read-only `GET /metrics` endpoint in Prometheus text format 0.0.4
+  with the `rustdesk_hbbs_*` counters: peer registrations (`register_peer_total`,
+  `register_pk_total`), punch-hole and relay requests by outcome (a `result`
+  label with a fixed value set) and online-status lookups
+  (`online_requests_total`). No label carries a peer ID, an address or key
+  material. Loopback-only on port 21121 by default; `HBBS_METRICS_PORT=0` opts
+  out and `HBBS_METRICS_BIND` moves the listener. A failed bind never takes
+  hbbs down.
 - hbbr: a per-ID relay quota (`MAX_SESSIONS_PER_ID`, off by default) that caps
   concurrent relay pairs per announced client ID at pair-up. A refused pair is
   counted per reason and closed on both legs. The console `quota` (`q`)

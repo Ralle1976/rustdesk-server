@@ -1,4 +1,5 @@
 use crate::common::*;
+use crate::metrics::RelayResult;
 use crate::peer::*;
 use hbb_common::{
     allow_err, bail,
@@ -271,6 +272,7 @@ impl RendezvousServer {
         );
         log::info!("Listening on websocket {}", listener3.local_addr()?);
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
+        crate::metrics::start_listener().await;
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
             ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
@@ -462,6 +464,7 @@ impl RendezvousServer {
                     // B registered
                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
+                        crate::metrics::count_register_peer(&rp.id);
                         self.update_addr(rp.id, addr, socket).await?;
                         if self.inner.serial > rp.serial {
                             let mut msg_out = RendezvousMessage::new();
@@ -475,6 +478,7 @@ impl RendezvousServer {
                     }
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    crate::metrics::count_register_pk();
                     if rk.uuid.is_empty() || rk.pk.is_empty() {
                         log::warn!("RegisterPk from {} rejected: empty uuid or pk", addr);
                         return send_rk_res(socket, addr, INVALID_ID_FORMAT).await;
@@ -634,6 +638,7 @@ impl RendezvousServer {
                             "Drop RequestRelay from {addr}: {err} (length {})",
                             rf.uuid.len()
                         );
+                        crate::metrics::count_relay_request(RelayResult::InvalidUuid);
                         return false;
                     }
                     // there maybe several attempt, so sink can be none
@@ -645,6 +650,9 @@ impl RendezvousServer {
                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
                         let peer_addr = peer.read().await.socket_addr;
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        crate::metrics::count_relay_request(RelayResult::Forwarded);
+                    } else {
+                        crate::metrics::count_relay_request(RelayResult::NotFound);
                     }
                     return true;
                 }
@@ -697,6 +705,7 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(_)) => {
+                    crate::metrics::count_register_pk();
                     let res = register_pk_response::Result::NOT_SUPPORT;
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_register_pk_response(RegisterPkResponse {
@@ -930,6 +939,7 @@ impl RendezvousServer {
         stream: &mut FramedStream,
         peers: Vec<String>,
     ) -> ResultType<()> {
+        crate::metrics::count_online_request();
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
@@ -997,6 +1007,7 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<()> {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
+        crate::metrics::count_punch_request(&msg);
         if let Some(addr) = to_addr {
             self.tx.send(Data::Msg(msg.into(), addr))?;
         } else {
@@ -1488,7 +1499,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
     let mut socket = FramedSocket::new(config::Config::get_any_listen_addr(addr.is_ipv4())).await?;
     let mut msg_out = RendezvousMessage::new();
     msg_out.set_register_peer(RegisterPeer {
-        id: "(:test_hbbs:)".to_owned(),
+        id: crate::metrics::SELF_TEST_PEER_ID.to_owned(),
         ..Default::default()
     });
     let mut last_time_recv = Instant::now();

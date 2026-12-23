@@ -203,6 +203,45 @@ stay low-cardinality and non-identifying. `reason` is the only non-`version`
 label allowed: two fixed values, non-identifying. If a future slice needs
 richer dimensions, it must re-pass this rule.
 
+### 2.4b hbbs metrics endpoint (Wave 6 slice 1)
+
+The rendezvous server gets an endpoint of the same shape as §2.4 on its own
+listener; every transport rule above applies unchanged (one request per
+connection, 2 KiB head cap, 10s read deadline, at most 8 concurrent
+connections, `GET /metrics` only).
+
+- Dedicated `TcpListener`, default `127.0.0.1:21121`; `HBBS_METRICS_PORT=0`
+  disables (and wins over `HBBS_METRICS_BIND`); `HBBS_METRICS_BIND` overrides
+  the bind address. An unparseable or out-of-range value falls back to the
+  default with one `warn` line.
+- Bind failure is fail-soft: one `warn` line, hbbs keeps serving, the endpoint
+  stays down.
+- Exposed metrics (all `rustdesk_hbbs_*`, HELP/TYPE lines mandatory):
+
+| Metric | Type | Counted when |
+|---|---|---|
+| `rustdesk_hbbs_register_peer_total` | counter | a `RegisterPeer` with a valid id arrives over UDP; the built-in keep-alive registration (once per second) is excluded |
+| `rustdesk_hbbs_register_pk_total` | counter | a `RegisterPk` arrives over UDP or over TCP (TCP is answered `NOT_SUPPORT`, still a request received) |
+| `rustdesk_hbbs_punch_requests_total` | counter | a `PunchHoleRequest` is answered; `result` is the reply hbbs sends: `punch`, `fetch_local_addr`, `id_not_exist`, `offline`, `license_mismatch` |
+| `rustdesk_hbbs_relay_requests_total` | counter | a `RequestRelay` arrives; `result` is `forwarded` (passed on to the registered peer), `not_found` or `invalid_uuid` |
+| `rustdesk_hbbs_online_requests_total` | counter | an `OnlineRequest` is answered on the NAT test port; once per request, however many peers it asks about |
+| `rustdesk_build_info{version="…"}` | gauge | constant `1`, labels: version only |
+
+**Label discipline (re-passed for this slice):** §2.4 allows no label but
+`version` and `reason`. This slice adds one more outcome label, `result`, on
+two families, with a closed vocabulary of eight values. It carries no peer
+id, address or key material. `LICENSE_OVERUSE` is defined by the protocol but
+never sent by hbbs, so it has no series. Any further label re-passes this
+rule.
+
+**Scope decisions:** counters only. The peer map has no size bound, so
+per-peer series would be a cardinality hole; gauges such as peers online are
+a follow-up that needs a definition identifying nobody. The listener is a
+second copy of the relay's transport rules, kept in `src/metrics/` inside
+hbbs rather than in `src/common/`, so the upstream hunks (#758/#764/#765)
+stay untouched and cherry-picks stay clean. Merging both listeners into one
+shared transport is a follow-up.
+
 ### 2.5 Tier map
 
 | Feature | Tier | Rationale |
@@ -311,8 +350,6 @@ quota → drain → history → metrics (shared seam in `relay_server.rs`), each
 slice appending its verification record to `docs/ACCEPTANCE_TESTS.md` before
 the next starts.
 
-Every feature ships with unit tests
-
 Every feature ships with unit tests (registry/console logic, in-module) and
 one real-binary integration test (loopback console + sockets, per the
 existing test style in `tests/`). The deterministic checks live in
@@ -320,3 +357,6 @@ existing test style in `tests/`). The deterministic checks live in
 --all-features` and `cargo clippy --locked --all-features --all-targets` with
 findings only outside changed hunks accepted. Maturity in the fleet roadmap
 only moves when that evidence exists.
+
+The Wave 6 hbbs metrics slice follows the same gates; its checks (HM1–HM13)
+and its verification record are appended to `docs/ACCEPTANCE_TESTS.md`.
