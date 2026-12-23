@@ -46,18 +46,21 @@ operator experience. (A future web console, if ever built, must re-pass the
 ## Metrics exposition contract
 
 - Prometheus text format **0.0.4**, `Content-Type: text/plain; version=0.0.4`.
-- Namespace `rustdesk_relay_*` (relay), `rustdesk_hbbs_*` reserved for hbbs.
+- Namespaces `rustdesk_relay_*` (relay) and `rustdesk_hbbs_*` (rendezvous);
+  `rustdesk_build_info` opens both expositions.
 - Every metric carries HELP and TYPE lines; counters end in `_total`; gauges
   do not.
-- **Label discipline:** low-cardinality, non-identifying labels only (e.g.
-  `version`). No client IDs, pair ids, IP addresses, no per-session series.
+- **Label discipline:** low-cardinality, non-identifying labels only:
+  `version`, plus one outcome label with a fixed value set (`reason` on the
+  relay, `result` on hbbs). No client IDs, peer ids, pair ids, IP addresses,
+  no per-session or per-peer series.
 - One exposition block per scrape, deterministic line order (metric name
   order), no timestamps. Counters reset to 0 on process restart — standard
   Prometheus reset semantics.
 - **Listener hardening:** one request per connection, then close
   (`Connection: close`); read deadline 10s; request line + headers capped
   at 2 KiB; at most 8 concurrent connections; bind failure is fail-soft
-  (one `warn`, relay keeps serving, endpoint stays down).
+  (one `warn`, the server keeps serving, endpoint stays down).
 - **Exposition correctness:** every line LF-terminated with a final LF;
   label values escaped (`\`, `"` and newline); only `GET /metrics` returns
   200; anything else 404 + close.

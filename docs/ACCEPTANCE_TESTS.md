@@ -70,6 +70,29 @@ metrics, while denial `warn` lines are rate-limited per pair id (SPEC_WALL
 | M9 | Metrics port already occupied | relay still serves (fail-soft); one `warn` at start-up; scrape connect stays refused |
 | M10 | More than 8 concurrent scrape connections | excess connections are closed promptly; the first 8 are served correctly |
 
+## HM — hbbs metrics endpoint (Wave 6 slice 1)
+
+The listener rules of M1–M4 and M8–M10, asserted on hbbs; the counter
+semantics are specified in SPEC_WALL §2.4b. Every counter test compares the
+complete twelve-value exposition, so a request that lands in two series or in
+none fails it.
+
+| # | Check | Observable result |
+|---|---|---|
+| HM1 | `GET /metrics` on a fresh hbbs | HTTP `200`, `Content-Type: text/plain; version=0.0.4`, `Content-Length` equal to the body length, LF-terminated with a final LF; the twelve series of SPEC_WALL §2.4b in exposition order, each metric with HELP and TYPE lines; every counter `0`; `rustdesk_build_info{version="<crate version>"} 1` |
+| HM2 | `POST /metrics` | `404`, socket closes |
+| HM3 | Default configuration | listener on loopback only; a connect to the host's non-loopback address is refused; log line `Listening on tcp 127.0.0.1:<port> for metrics` |
+| HM4 | `HBBS_METRICS_PORT=0` | no listener; hbbs still answers peers; log line `Metrics endpoint disabled (HBBS_METRICS_PORT=0)` |
+| HM5 | `HBBS_METRICS_BIND=0.0.0.0` | the endpoint answers on the host's non-loopback address |
+| HM6 | Metrics port already occupied | hbbs still answers peers (fail-soft); log line `Metrics listener on 127.0.0.1:<port> failed` |
+| HM7 | Server idle for 2.5 s | `register_peer_total` stays `0`: the built-in keep-alive registration, sent once per second, is not counted |
+| HM8 | One UDP `RegisterPeer`, one UDP and one TCP `RegisterPk` | `register_peer_total 1`, `register_pk_total 2` |
+| HM9 | `PunchHoleRequest` for an unknown peer, for a loopback peer from loopback, with a wrong licence key, for a LAN peer from another address | exactly one increment of `id_not_exist`, `fetch_local_addr`, `license_mismatch`, `punch` respectively; the peer receives `FetchLocalAddr` or `PunchHole`, the asking socket a `PunchHoleResponse` |
+| HM10 | `RequestRelay` for an unknown peer, with a malformed uuid, for a registered peer | exactly one increment of `not_found`, `invalid_uuid`, `forwarded`; the registered peer receives the relay request |
+| HM11 | `OnlineRequest` for a registered peer | `online_requests_total 1`; the peer's state bit is set |
+| HM12 | Labels | only `version` and `result`; every `result` value is one of the eight declared values (unit test over the exposition) |
+| HM13 | Every counted event | each counter call advances exactly its own series; a `LICENSE_OVERUSE` reply and a non-reply message are not punch results (unit test) |
+
 ## H — session history
 
 | # | Check | Observable result |
@@ -226,3 +249,55 @@ exhausted its answer budget after the accounting finding; the narrowed second
 pass confirmed the injection finding and reported no further defect. The
 desktop/mobile visual check is not applicable — this repository has no UI,
 3D or game surface; the operator surfaces are the text transcripts above.
+
+## Verification record — Wave 6 slice 1 (hbbs metrics)
+
+Run on `fleet/job-mxz8ok5m-d75409` on 2026-12-23, on top of the stage-5
+handover commit (`7c490b7`). Nothing was merged, tagged, deployed or
+published, and the upstream repository was not touched.
+
+Two defects in the shared test harness surfaced before the slice itself and
+are fixed in their own commits: the port reservation could place a relay on
+its own default metrics listener (`331ac0b`), and the UDP readiness probe
+spent its whole poll budget on a connection reset while hbbs was not
+listening yet (`413641a`).
+
+| Command | Observed result |
+|---|---|
+| `cargo test --locked --all-features` (Linux, `rust:1-bookworm`, cargo 1.100.0) | **85 passed, 0 failed**: 27 hbbs lib unit (9 new), 36 hbbr unit, 22 real-binary integration (5 new: 3 endpoint, 2 counters) |
+| The two new integration binaries, repeated 8× | green every time (40 test runs) |
+| `cargo clippy --locked --all-features --all-targets` (cargo 1.100.0 on Linux, 1.97.0 on the Windows host) | exits clean; no finding in `src/metrics/`, the new tests or an inserted line of `rendezvous_server.rs` |
+| `cargo check --locked --all-features --all-targets` (1.97.0, Windows host) | exits clean |
+| Zero-leak scan of the slice diff | clean: `127.0.0.1` and `0.0.0.0` are the only addresses, no secrets, no absolute local paths, no private IPs/hostnames, no AI artifacts |
+
+Evidence (check id → asserted in):
+
+- HM1, HM2, HM3 — `hbbs_metrics_endpoint::exposition_is_text_format_004_on_loopback_by_default`
+- HM4, HM6 — `hbbs_metrics_endpoint::endpoint_is_opt_out_and_never_takes_hbbs_down`
+- HM5 — `hbbs_metrics_endpoint::bind_override_moves_the_endpoint_off_loopback`
+- HM7–HM11 — `hbbs_metrics_counters::requests_land_in_exactly_one_series`
+  (HM7; HM9 unknown peer and loopback; HM10 `not_found` and `invalid_uuid`;
+  HM11) and `hbbs_metrics_counters::punch_and_relay_outcomes_for_a_peer_on_another_address`
+  (HM9 wrong key and LAN punch; HM10 `forwarded`)
+- HM12, HM13 — `metrics::tests`; the listener rules of M8–M10 —
+  `metrics::listener::tests`
+
+Honest notes:
+
+- The suite ran in a Linux container. On the Windows build host the stable
+  toolchain (rustc 1.100.1) crashes with an access violation while compiling
+  the hbbs lib, and a listening `hbbs.exe` triggers the OS firewall prompt, so
+  the host only ran `cargo check` and `cargo clippy` with 1.97.0.
+- `rendezvous_server.rs` was not split, as the slice demanded. It takes eight
+  one-line counter calls, the listener start and one constant in place of the
+  keep-alive peer id literal, all outside the upstream hunks (#758/#764/#765).
+- Two pre-existing clippy findings sit next to inserted lines in
+  `rendezvous_server.rs` (a redundant `trace!` reference, a manual `div_ceil`).
+  They are on untouched lines and were left alone.
+- Fork facts the tests had to respect: without `-k`, hbbs in this fork
+  generates a key pair and enforces it, so a `PunchHoleRequest` with the wrong
+  licence key is counted as `license_mismatch`; and a plain `RegisterPeer`
+  does not put a peer into the peer map — only `RegisterPk` does.
+- The `offline` series has no integration check: hbbs answers `OFFLINE` only
+  for a registered peer that has not refreshed for 30 s (`REG_TIMEOUT`), too
+  slow for a test in this style. Its classification is covered by HM13.

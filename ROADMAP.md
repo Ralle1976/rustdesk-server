@@ -40,18 +40,22 @@ its reason to exist.
 ## 2. Honest product state (validated 2026-12-10)
 
 - **What carries:** hbbs/hbbr run upstream-compatible, `cargo test --locked
-  --all-features` is green at 71/71 (54 unit + 17 real-binary integration
-  tests), clippy clean in changed hunks, zero-leak gates green. The relay has
-  a live view (`sessions`), per-session control (`kill`), a per-ID quota, a
+  --all-features` is green at 71/71 on `master` (54 unit + 17 real-binary
+  integration tests) and at 85/85 on the Wave 6 slice-1 branch, clippy clean
+  in changed hunks, zero-leak gates green. The relay has a live view
+  (`sessions`), per-session control (`kill`), a per-ID quota, a
   drain mode, a bounded session history and a loopback `GET /metrics`
   endpoint on the loopback console — the four Wave 5 guardrails are
   implemented and verified, and the stage-4 cross-audit hardened quota slot
   release on pair-id reuse plus pair-id escaping on the console and log
-  lines (see `docs/ACCEPTANCE_TESTS.md`).
+  lines (see `docs/ACCEPTANCE_TESTS.md`). Wave 6 slice 1 adds the matching
+  `rustdesk_hbbs_*` endpoint on hbbs: registrations, punch-hole and relay
+  requests by outcome, online-status lookups.
 - **Where it is still short:** the release tag `1.1.17` and the upstream PR
   sync (#758/#764/#765) remain `waiting_go`; the Tier 3 hooks (per-IP quota
-  key, waiting-leg cap, history file sink, hbbs metrics, persistent history)
-  are reserved but unbuilt.
+  key, waiting-leg cap, history file sink, persistent history)
+  are reserved but unbuilt, and hbbs metrics are counters only — no gauges,
+  and the hbbr and hbbs listeners do not share a transport yet.
 - **Schieflage (being corrected by this blueprint):** the fork accumulated
   waves of features without a frozen spec wall; `relay_server.rs` and
   `rendezvous_server.rs` remain upstream-sized single modules (~2.2k/~1.7k
@@ -82,6 +86,12 @@ its reason to exist.
   cross-audit fixed quota slot release on pair-id reuse and escaped pair ids
   on the console/log surfaces. Merge, tag and upstream sync stay
   `waiting_go`.
+- **Wave 6 slice 1:** hbbs observability: the reserved `rustdesk_hbbs_*`
+  namespace on a loopback `GET /metrics` endpoint
+  (`HBBS_METRICS_PORT`/`HBBS_METRICS_BIND`) — registration, punch-hole and
+  relay-request counters by outcome plus online-status lookups. Implemented
+  on `fleet/job-mxz8ok5m-d75409`, **not merged**; the upstream hunks
+  (#758/#764/#765) are untouched (see `docs/wave-6-rustdesk-server.md`).
 
 ---
 
@@ -118,8 +128,9 @@ enterprise-blueprint mandate:
 - `MAX_SESSIONS_PER_IP` (quota key: source address) and a waiting-leg cap —
   reserved env names, not accepted until implemented.
 - JSONL/file sink for history with a documented redaction policy.
-- `rustdesk_hbbs_*` metric namespace reserved for a later hbbs slice
-  (registrations, punch requests, online-status load).
+- `rustdesk_hbbs_*` metric namespace — reserved here, built in Wave 6 slice 1
+  (registrations, punch and relay requests, online-status lookups; counters
+  only).
 - Protocol-level quota rejection message (instead of socket close) once
   coordinated with upstream clients.
 - Persistent history (SQLite) — only if a real forensics need appears; the
@@ -158,7 +169,10 @@ budget per slice: unit + one real-binary integration test, `cargo test
 
 - Module split `relay_server.rs` / `rendezvous_server.rs` — **gated on the
   upstream PRs (#758/#764/#765) landing**, so cherry-picks stay clean.
-- hbbs metrics slice on the reserved `rustdesk_hbbs_*` namespace.
+- hbbs metrics slice on the reserved `rustdesk_hbbs_*` namespace — slice 1
+  (counters) is implemented on `fleet/job-mxz8ok5m-d75409`; still open: merge
+  the hbbr and hbbs listeners into one shared transport, and gauges once they
+  have a definition that identifies nobody.
 - Waiting-leg cap and per-IP quota key from the (B) hooks if abuse patterns
   demand them.
 - Upstream-PR follow-ups and tag `1.1.17` release whenever owner GO arrives.
