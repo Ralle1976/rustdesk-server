@@ -87,6 +87,11 @@ documented here, newest first.
   connection, closes on a 10s read deadline, caps the request head at 2 KiB,
   allows eight concurrent connections, and a bind failure only disables
   metrics.
+- Real-binary coverage of the `offline` punch-hole outcome: a peer the
+  restarted server no longer holds in memory is read back from the database
+  with an expired registration time and answered `OFFLINE`, which counts in
+  `rustdesk_hbbs_punch_requests_total{result="offline"}` without waiting out
+  the 30 s registration timeout.
 - Real-binary integration tests for the guardrails: quota gating and slot
   release, lowering the cap under live sessions, drain gating and warn rate
   limiting, history end-reason classification and capacity, and the metrics
@@ -113,6 +118,11 @@ documented here, newest first.
 
 ### Changed
 
+- hbbs and hbbr serve their `GET /metrics` endpoint from one shared listener
+  transport (`src/metrics_listener.rs`) instead of two copies of the same
+  hardening rules. No behaviour change: the ports, the `METRICS_*` and
+  `HBBS_METRICS_*` knobs, the `rustdesk_relay_*` and `rustdesk_hbbs_*` metric
+  names, the log lines and the connection limits are unchanged.
 - hbbr: a relay leg must announce a non-empty client ID of at most 512 bytes;
   an empty or over-bound ID refuses the pair and closes both legs (counted as
   a quota denial). Real clients always announce their ID, so the bound only

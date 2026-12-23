@@ -79,13 +79,53 @@ binaries repeated eight times stay green. `cargo clippy --locked
 with 1.97.0. Zero-leak scan of the slice diff: clean. The command table and
 the check-to-test map are in `docs/ACCEPTANCE_TESTS.md`.
 
-## Follow-ups (not in this slice)
+## Slice 2 — one shared listener transport and the `offline` outcome
 
-1. Merge the hbbr and hbbs listeners into one shared transport.
+Run on `fleet/job-mxzf3vwg-003eba` on 2026-12-23, fork-local like slice 1.
+
+### Shared transport
+
+`src/metrics/listener/mod.rs` and the listener block in `src/relay_server.rs`
+were two copies of the same rules. They are now one module,
+`src/metrics_listener.rs`, declared by both crate roots (`src/lib.rs` for
+hbbs, `src/hbbr.rs` for hbbr); the hbbs copy under `src/metrics/listener/` is
+gone. `start()` takes the port knob, its default, the bind knob, the server
+name for the fail-soft warn line and a render step, which may be async because
+the relay's exposition takes locks. Nothing else changed: the hardening rules,
+both defaults, both env-var pairs, both metric-name sets and every log line
+stay as they were.
+
+The rules the shared transport carries, as they exist today: loopback-only by
+default, an explicit bind knob to widen it, a fail-soft bind, `GET /metrics`
+only with `404` for anything else, a 2 KiB request-head cap, a 10 s read
+deadline and eight concurrent connections. An over-long head is closed without
+a response rather than answered with a status; there is no `405`, `413` or
+`431` in either implementation, and slice 2 did not add one, because that
+would change what a scraper sees.
+
+### `offline` coverage
+
+`tests/hbbs_metrics_counters.rs` gained a real-binary check for the `offline`
+outcome that needs no 30 s wait: a peer registered against one server is
+asked for after that server was restarted on the same database. The restarted
+process does not hold the peer in memory, so `PeerMap::get` reads it back from
+the database with the expired registration time of a default `Peer`, and the
+same `elapsed >= REG_TIMEOUT` branch that times out a live registration
+answers `OFFLINE`. The test asserts the reply's failure and the exposition
+(`offline` at 1, every other series untouched).
+
+This covers the outcome and the counter, not a registration that actually
+timed out: a live peer ageing past 30 s still has no test, because it would
+cost 30 s of wall clock per run.
+
+### Follow-ups
+
+1. ~~Merge the hbbr and hbbs listeners into one shared transport.~~ Done in
+   slice 2.
 2. Gauges once they have a definition that identifies nobody, for example
    peers currently online.
-3. The `offline` outcome has unit coverage only; its integration check
-   needs a registration that timed out (30 s).
+3. The `offline` outcome is covered through the database-fallback path (slice
+   2); a live registration timing out after 30 s is still uncovered.
 4. hbbs posts a version-check request to the RustDesk update API at start-up
    and daily (`src/common/updates.rs`, upstream behaviour) and has no knob
    to switch it off.

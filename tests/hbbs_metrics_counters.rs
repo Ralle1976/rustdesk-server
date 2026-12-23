@@ -10,12 +10,13 @@ mod protocol;
 
 use exposition::*;
 use hbb_common::{
-    rendezvous_proto::{rendezvous_message, OnlineRequest, RendezvousMessage},
+    rendezvous_proto::{punch_hole_response, rendezvous_message, OnlineRequest, RendezvousMessage},
     tokio::net::UdpSocket,
 };
 use hbbs::*;
 use protocol::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use tempfile::TempDir;
 
 #[test]
 fn requests_land_in_exactly_one_series() {
@@ -153,5 +154,47 @@ fn punch_and_relay_outcomes_for_a_peer_on_another_address() {
         let body = scrape(metrics).await;
         assert_eq!(series(&body), all_series());
         assert_eq!(values(&body), [1, 0, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0]);
+    });
+}
+
+/// The `offline` outcome, reached without waiting out the 30 s registration
+/// timeout: a peer the restarted server no longer holds in memory is read back
+/// from the database with an already expired registration time, so the same
+/// branch that times out a live registration answers it.
+#[test]
+fn a_peer_the_restarted_server_does_not_hold_is_offline() {
+    runtime().block_on(async {
+        let dir = TempDir::new().unwrap();
+        let metrics_port = common::free_loopback_port();
+        let port_text = metrics_port.to_string();
+        let envs = [("HBBS_METRICS_PORT", port_text.as_str())];
+
+        let first = start_hbbs_in(dir.path(), &envs, Some(KEY)).await;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp_roundtrip(&peer, first.addr(), &register_peer("offlinepe1")).await;
+        register_pk_ok(&peer, first.addr(), "offlinepe1").await;
+        drop(first);
+
+        // Same database, fresh process: the registration survives, the peer
+        // entry does not.
+        let second = start_hbbs_in(dir.path(), &envs, Some(KEY)).await;
+        let reply = tcp_roundtrip(
+            &mut framed_connect(second.addr()).await,
+            &punch_hole("offlinepe1", KEY),
+        )
+        .await;
+        match reply.union {
+            Some(rendezvous_message::Union::PunchHoleResponse(response)) => assert_eq!(
+                response.failure.enum_value(),
+                Ok(punch_hole_response::Failure::OFFLINE),
+                "unexpected failure: {response:?}"
+            ),
+            other => panic!("unexpected reply to the punch-hole request: {other:?}"),
+        }
+
+        let metrics = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), metrics_port);
+        let body = scrape(metrics).await;
+        assert_eq!(series(&body), all_series());
+        assert_eq!(values(&body), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     });
 }
