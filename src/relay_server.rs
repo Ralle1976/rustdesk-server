@@ -146,6 +146,8 @@ static SESSIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SESSIONS_DENIED_QUOTA: AtomicU64 = AtomicU64::new(0);
 /// Legs/pairs the drain gate refused, for `denied_total{reason="drain"}`.
 static SESSIONS_DENIED_DRAIN: AtomicU64 = AtomicU64::new(0);
+/// Legs the pair-id gate refused, for `denied_total{reason="in_use"}`.
+static SESSIONS_DENIED_IN_USE: AtomicU64 = AtomicU64::new(0);
 /// Lifetime relayed bits, fed from relay-task deltas plus the final total
 /// (SPEC_WALL §2.4) so a teardown can neither lose the tail nor double count.
 static RELAYED_BITS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -331,10 +333,25 @@ fn env_capacity(name: &str, default: usize) -> usize {
 }
 
 /// Quota keys are attacker-chosen text (SPEC_WALL §3): opaque, bounded, never
-/// parsed, never truncated. An ID outside the bound refuses the pair instead
-/// of being truncated (collides distinct clients) or bucketed (quota bypass).
-fn valid_quota_key(id: &str) -> bool {
-    !id.is_empty() && id.len() <= QUOTA_KEY_MAX_BYTES
+/// parsed, never truncated. An announced ID over the bound refuses the pair
+/// instead of being truncated (collides distinct clients) or bucketed (quota
+/// bypass). An empty announced ID is no identity at all, not an abusive one:
+/// the first-party controlled leg announces none (upstream sends
+/// `RequestRelay { licence_key, uuid, ..Default::default() }`), so it is no
+/// quota key and must never refuse the pair.
+fn quota_key_within_bound(id: &str) -> bool {
+    id.len() <= QUOTA_KEY_MAX_BYTES
+}
+
+/// An announced ID the client did not send reads as `-` in the history line.
+/// The first-party controlled leg announces none, so an empty field would
+/// otherwise look like a broken column.
+fn display_announced_id(id: &str) -> String {
+    if id.is_empty() {
+        "-".to_owned()
+    } else {
+        display_id(id)
+    }
 }
 
 /// Escapes control characters and the escape character itself before an
@@ -383,7 +400,12 @@ async fn admit_pair(pair_ids: &[String]) -> Admission {
     let cap = MAX_SESSIONS_PER_ID.load(Ordering::SeqCst);
     let mut tracked: Vec<&str> = Vec::with_capacity(pair_ids.len());
     for id in pair_ids {
-        if !valid_quota_key(id) || (cap > 0 && active.get(id).copied().unwrap_or(0) >= cap) {
+        // An empty announced ID is no identity, not an abusive one: it is no
+        // quota key, so it neither counts nor refuses the pair.
+        if id.is_empty() {
+            continue;
+        }
+        if !quota_key_within_bound(id) || (cap > 0 && active.get(id).copied().unwrap_or(0) >= cap) {
             SESSIONS_DENIED_QUOTA.fetch_add(1, Ordering::SeqCst);
             return Admission::Denied(DenyReason::Quota);
         }
@@ -422,6 +444,11 @@ async fn release_pair_ids(ids: &[String]) {
     let mut active = ACTIVE_PER_ID.write().await;
     let mut released: Vec<&str> = Vec::new();
     for id in ids {
+        // Only a counted key is released: an empty announced ID was never a
+        // quota key (admit_pair skips it), so it has no slot to release.
+        if id.is_empty() {
+            continue;
+        }
         if released.contains(&id.as_str()) {
             continue;
         }
@@ -437,11 +464,12 @@ async fn release_pair_ids(ids: &[String]) {
 }
 
 /// Runs the single teardown path for one finished pair (SPEC_WALL §2.2). The
-/// registry entry and the history entry are ownership-checked, so a reused
-/// client-chosen pair id cannot have its replacement removed or accounted for.
-/// The slots this pair-up took are released either way: from the stored pair's
-/// own IDs while the entry is ours, otherwise from the IDs this pair announced
-/// at admission — exactly what its pair-up incremented (Q13).
+/// registry entry and the history entry are ownership-checked: the pair-id gate
+/// keeps a live id from being re-paired, and a teardown that still finds a
+/// foreign entry under its id must not remove or account for it. The slots
+/// this pair-up took are released either way: from the stored pair's own IDs
+/// while the entry is ours, otherwise from the IDs this pair announced at
+/// admission — exactly what its pair-up incremented (Q13).
 async fn finish_pair(
     uuid: &str,
     a: SocketAddr,
@@ -490,11 +518,12 @@ async fn finish_pair(
             });
             record_history(entry).await;
         }
-        // The entry was replaced by a pair with the same client-chosen id: the
-        // ended pair still releases its own slots, but never the replacement's.
-        // The audit trail keeps the truth anyway (`superseded: true`): the
-        // memory ring skips the entry, but a persistent trail must not be
-        // selectively erasable by a same-pair-id race.
+        // The entry under this id is not ours. The pair-id gate makes this
+        // unreachable today; the teardown stays ownership-checked anyway: the
+        // ended pair still releases its own slots, but never the other pair's.
+        // The audit trail keeps the truth (`superseded: true`): the memory ring
+        // skips the entry, but a persistent trail must not be selectively
+        // erasable by a same-pair-id race.
         None => {
             release_pair_ids(&[pair_a.to_owned(), pair_b.to_owned()]).await;
             audit_sink::record(&AuditRecord {
@@ -561,8 +590,8 @@ async fn history_view(limit: usize) -> String {
             entry.elapsed_secs,
             entry.total_bits as f64 / 1024. / 1024. / 8.,
             entry.reason.as_str(),
-            display_id(&entry.id_a),
-            display_id(&entry.id_b)
+            display_announced_id(&entry.id_a),
+            display_announced_id(&entry.id_b)
         );
     }
     res
@@ -606,6 +635,7 @@ async fn build_metrics() -> String {
     let sessions_total = SESSIONS_TOTAL.load(Ordering::SeqCst);
     let denied_quota = SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst);
     let denied_drain = SESSIONS_DENIED_DRAIN.load(Ordering::SeqCst);
+    let denied_in_use = SESSIONS_DENIED_IN_USE.load(Ordering::SeqCst);
     let bytes_total = RELAYED_BITS_TOTAL.load(Ordering::SeqCst) / 8;
     let drain_active = u8::from(DRAINING.load(Ordering::SeqCst));
     let mut res = String::new();
@@ -618,7 +648,7 @@ async fn build_metrics() -> String {
     let _ = writeln!(res, "# HELP rustdesk_relay_sessions_total Lifetime relay pair-ups.");
     let _ = writeln!(res, "# TYPE rustdesk_relay_sessions_total counter");
     let _ = writeln!(res, "rustdesk_relay_sessions_total {sessions_total}");
-    let _ = writeln!(res, "# HELP rustdesk_relay_sessions_denied_total Pair-up attempts refused by an operator guardrail, by reason.");
+    let _ = writeln!(res, "# HELP rustdesk_relay_sessions_denied_total Pair-ups and waiting legs refused by a relay gate, by reason.");
     let _ = writeln!(res, "# TYPE rustdesk_relay_sessions_denied_total counter");
     let _ = writeln!(
         res,
@@ -627,6 +657,10 @@ async fn build_metrics() -> String {
     let _ = writeln!(
         res,
         "rustdesk_relay_sessions_denied_total{{reason=\"drain\"}} {denied_drain}"
+    );
+    let _ = writeln!(
+        res,
+        "rustdesk_relay_sessions_denied_total{{reason=\"in_use\"}} {denied_in_use}"
     );
     let _ = writeln!(res, "# HELP rustdesk_relay_bytes_total Lifetime relayed bytes.");
     let _ = writeln!(res, "# TYPE rustdesk_relay_bytes_total counter");
@@ -874,6 +908,8 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
         Some("kill" | "k") => {
             if let Some(uuid) = fds.next() {
                 res = kill_session(uuid).await;
+            } else {
+                res = "usage: kill <uuid>\n".to_owned();
             }
         }
         Some("quota" | "q") => {
@@ -922,6 +958,12 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 },
                 None => res = history_view(20).await,
             }
+        }
+        // A token that is no command gets a definite answer: an operator who
+        // types `session` must not read silence as "no sessions". A connection
+        // that sends nothing (a readiness probe) still gets nothing.
+        Some(unknown) if !unknown.is_empty() => {
+            res = format!("unknown command: {unknown}\n");
         }
         _ => {}
     }
@@ -1113,7 +1155,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                 if !rf.uuid.is_empty() {
                     let mut peers = PEERS.lock().await;
                     if let Some((_, waiting_addr, mut peer, waiting_id)) = peers.remove(&rf.uuid) {
-                        drop(peers);
+                        // The guard stays held until the session is registered,
+                        // so the park-time pair-id check below and this insert
+                        // see the same `PEERS` state: nothing parks for an id
+                        // between its pair-up and its registration. No path
+                        // takes `PEERS` while holding another registry lock.
                         // Gate and admission run before any registry work: a
                         // refused pair closes both legs by dropping them, and
                         // a live override of the cap gates new pair-ups only
@@ -1122,6 +1168,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         match admit_pair(&pair_ids).await {
                             Admission::Admitted => {}
                             Admission::Denied(reason) => {
+                                drop(peers);
                                 let fingerprint = match reason {
                                     DenyReason::Drain => "drain".to_owned(),
                                     DenyReason::Quota => format!(
@@ -1157,6 +1204,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                                 id_b: waiting_id.clone(),
                             },
                         );
+                        drop(peers);
                         if !stream.is_ws() && !peer.is_ws() {
                             peer.set_raw();
                             stream.set_raw();
@@ -1184,9 +1232,9 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             end.elapsed_secs
                         );
                         // The session is over: it leaves the console `sessions`
-                        // view together with its usage numbers, and its slots
-                        // are released even when a reused pair id replaced the
-                        // registry entry (finish_pair).
+                        // view together with its usage numbers, and the
+                        // ownership-checked teardown releases its slots
+                        // (finish_pair).
                         finish_pair(
                             &rf.uuid,
                             addr,
@@ -1202,13 +1250,34 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         // arrives while draining gets no waiting slot, counted
                         // and warn-rate-limited. A leg parked before drain
                         // started is not swept; a pairing attempt during drain
-                        // refuses it at the pair-up gate.
+                        // refuses it at the pair-up gate. Checked before the
+                        // pair-id gate, as at pair-up (Q9): a refusal during a
+                        // drain always counts as `drain`.
                         if DRAINING.load(Ordering::SeqCst) {
                             drop(peers);
                             SESSIONS_DENIED_DRAIN.fetch_add(1, Ordering::SeqCst);
                             if warn_denial_once(&rf.uuid, "drain").await {
                                 log::warn!(
                                     "Refused waiting leg {} from {}: drain gate",
+                                    log_uuid,
+                                    addr
+                                );
+                            }
+                            return;
+                        }
+                        // Pair-id gate at park time (SPEC_WALL §2.2): a live
+                        // session owns its pair id until it ends. First-party
+                        // clients draw one fresh UUID per session and announce
+                        // it on both of its legs, so a further leg naming a
+                        // live session's id belongs to no session. Letting it
+                        // pair would replace the registry entry and hide the
+                        // running session from `sessions`, `kill` and `history`.
+                        if SESSIONS.read().await.contains_key(&rf.uuid) {
+                            drop(peers);
+                            SESSIONS_DENIED_IN_USE.fetch_add(1, Ordering::SeqCst);
+                            if warn_denial_once(&rf.uuid, "in_use").await {
+                                log::warn!(
+                                    "Refused relay request {} from {}: pair id already in use",
                                     log_uuid,
                                     addr
                                 );
@@ -1287,7 +1356,10 @@ async fn relay(
     let blacklist_limiter = <Limiter>::new(LIMIT_SPEED.load(Ordering::SeqCst) as _);
     let downgrade_threshold =
         (sb * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100. / 1000.) as usize; // in bit/ms
-    let mut timer = interval(Duration::from_secs(3));
+    // The tick is the only loop pass a quiet session gets, and the accounting
+    // below runs after a pass: at a longer period a burst followed by silence
+    // stayed at 0.00MB in `sessions` and `usage` until the next tick.
+    let mut timer = interval(Duration::from_secs(1));
     let mut last_recv_time = std::time::Instant::now();
     let reason;
     loop {
@@ -1757,22 +1829,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_gate_refuses_invalid_and_over_bound_ids() {
+    async fn quota_gate_admits_a_pair_without_an_announced_id() {
+        let _guard = GUARDRAIL_TEST_LOCK.lock().await;
+        MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
+        // The first-party controlled leg announces no id at all (upstream sends
+        // `RequestRelay { licence_key, uuid, ..Default::default() }`): an absent
+        // identity is no quota key and must not refuse the pair.
+        assert_eq!(
+            admit_pair(&[String::new(), "one-quota-id".to_owned()]).await,
+            Admission::Admitted
+        );
+        {
+            let active = ACTIVE_PER_ID.read().await;
+            assert!(!active.contains_key(""), "an empty ID became a quota key");
+            assert_eq!(active.get("one-quota-id"), Some(&1));
+        }
+        release_pair_ids(&[String::new(), "one-quota-id".to_owned()]).await;
+        assert!(!ACTIVE_PER_ID.read().await.contains_key("one-quota-id"));
+    }
+
+    #[tokio::test]
+    async fn quota_gate_refuses_an_over_bound_id() {
         let _guard = GUARDRAIL_TEST_LOCK.lock().await;
         MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
         let before = SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst);
-        assert_eq!(
-            admit_pair(&[String::new()]).await,
-            Admission::Denied(DenyReason::Quota)
-        );
         let over = "x".repeat(QUOTA_KEY_MAX_BYTES + 1);
         assert_eq!(
             admit_pair(std::slice::from_ref(&over)).await,
             Admission::Denied(DenyReason::Quota)
         );
-        assert!(SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst) >= before + 2);
+        assert!(SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst) > before);
         let active = ACTIVE_PER_ID.read().await;
-        assert!(!active.contains_key(""), "an empty ID became a quota key");
         assert!(!active.contains_key(&over), "an over-bound ID became a quota key");
     }
 
@@ -1818,7 +1905,7 @@ mod tests {
     async fn reused_pair_id_still_releases_its_quota_slots() {
         let _guard = GUARDRAIL_TEST_LOCK.lock().await;
         MAX_SESSIONS_PER_ID.store(0, Ordering::SeqCst);
-        HISTORY_CAPACITY.store(0, Ordering::SeqCst);
+        HISTORY_CAPACITY.store(4, Ordering::SeqCst);
         let uuid = "reuse-quota-uuid";
         let id_a = "reuse-quota-id-a";
         let id_b = "reuse-quota-id-b";
@@ -1875,6 +1962,10 @@ mod tests {
             SESSIONS.read().await.contains_key(uuid),
             "the ended pair removed its replacement's entry"
         );
+        assert!(
+            HISTORY.read().await.iter().all(|entry| entry.a != a1),
+            "the history recorded a pair whose registry entry was not its own (Q14)"
+        );
 
         finish_pair(
             uuid,
@@ -1892,6 +1983,16 @@ mod tests {
         assert!(!ACTIVE_PER_ID.read().await.contains_key(id_a));
         assert!(!ACTIVE_PER_ID.read().await.contains_key(id_b));
         assert!(!SESSIONS.read().await.contains_key(uuid));
+        {
+            let history = HISTORY.read().await;
+            assert_eq!(
+                history.len(),
+                1,
+                "the owning pair's end must be recorded once"
+            );
+            assert_eq!(history[0].a, a2);
+        }
+        HISTORY.write().await.clear();
         HISTORY_CAPACITY.store(DEFAULT_HISTORY_CAPACITY, Ordering::SeqCst);
     }
 

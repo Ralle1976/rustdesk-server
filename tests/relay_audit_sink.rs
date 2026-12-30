@@ -1,8 +1,7 @@
 //! Real-binary acceptance checks for the Wave 6 audit sink: redacted JSONL
 //! by default, clear addresses only behind `AUDIT_SINK_REDACT=off`, the sink
-//! runs independently of the history ring, and a pair whose registry entry
-//! was replaced by a reused pair id still leaves the truthful `superseded`
-//! audit line.
+//! runs independently of the history ring, and a pair announcing the id of a
+//! live session is refused before it can touch the audit trail.
 
 use hbb_common::{
     futures_util::stream::StreamExt,
@@ -156,15 +155,15 @@ async fn run_redact_off() {
 }
 
 #[test]
-fn audit_sink_keeps_the_superseded_truth_on_pair_id_reuse() {
+fn audit_sink_refuses_pair_id_reuse_before_the_audit_trail() {
     hbb_common::tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(run_superseded());
+        .block_on(run_reuse_refused());
 }
 
-async fn run_superseded() {
+async fn run_reuse_refused() {
     let work = tempfile::TempDir::new().unwrap();
     let sink_path = work.path().join("audit.jsonl");
     let relay = common::start_hbbr_env(&[
@@ -176,53 +175,40 @@ async fn run_superseded() {
     // Leg set A pairs under pair id `audit-3`.
     let (mut ws_a, mut tcp_a) =
         common::pair(&relay, "audit-3", "a3-ws", "a3-tcp").await;
-    // Leg set B re-parks under the SAME pair id while A is relaying; its
-    // pair-up replaces A's registry entry (the stage-4 residual scenario).
-    let mut ws_b = common::park_leg(&relay, "audit-3", "a3-ws2").await;
+    // Leg set B announces the SAME pair id while A is relaying: the pair-id
+    // gate closes both legs, so B never holds the registry entry.
+    let mut ws_b = common::ws_leg(&relay, "audit-3", "a3-ws2").await;
     let mut tcp_b = common::tcp_leg(&relay, "audit-3", "a3-tcp2").await;
-    // B's admission replaces the registry entry; the `quota` view gains B's
-    // announced IDs — deterministic proof that the replacement happened.
-    common::wait_for_console(port, "quota", "a3-tcp2: 1").await;
-    // A closes while B's entry owns the registry: A's teardown must leave
-    // the superseded audit line instead of silently dropping the session.
+    assert!(
+        common::closed_by_peer(&mut tcp_b, 3_000).await,
+        "a refused tcp leg stayed open"
+    );
+    let closed = timeout(3_000, ws_b.next()).await;
+    assert!(
+        matches!(closed, Ok(None) | Ok(Some(Err(_)))),
+        "a refused websocket leg stayed open: {closed:?}"
+    );
+    let quota = common::console_query(port, "quota").await;
+    assert!(
+        !quota.contains("a3-tcp2") && !quota.contains("a3-ws2"),
+        "a refused pair took quota slots: {quota}"
+    );
+
+    // A ends normally: exactly one audit line, and it is not superseded.
     close_cleanly(&mut ws_a, &mut tcp_a).await;
     drop(ws_a);
     drop(tcp_a);
-    let superseded = wait_for_audit_record(&sink_path, "audit-3").await;
-    assert_eq!(superseded["superseded"], true);
-    assert_eq!(superseded["id_a"], "a3-tcp");
-    assert_eq!(superseded["id_b"], "a3-ws");
-    assert_eq!(superseded["reason"], "closed");
-    // B ends later with its own entry: a normal (non-superseded) line.
-    tcp_b.write_all(&common::framed(&[9u8; 1024])).await.unwrap();
-    let got = timeout(5_000, ws_b.next())
-        .await
-        .expect("leg set B did not relay")
-        .expect("leg set B was closed")
-        .unwrap();
-    assert_eq!(got.into_data().len(), 1024);
-    close_cleanly(&mut ws_b, &mut tcp_b).await;
     drop(ws_b);
     drop(tcp_b);
-    // Both lines exist and carry the two leg sets' identities correctly.
-    let raw = wait_for_audit_lines(&sink_path, 2).await;
-    let mut superseded_count = 0;
-    let mut normal_count = 0;
-    for line in raw.lines() {
-        let value: serde_json::Value = serde_json::from_str(line)
-            .unwrap_or_else(|err| panic!("not json: {err}: {line}"));
-        if value["uuid"] == "audit-3" {
-            if value["superseded"] == true {
-                superseded_count += 1;
-                assert_eq!(value["id_a"], "a3-tcp");
-                assert_eq!(value["id_b"], "a3-ws");
-            } else {
-                normal_count += 1;
-                assert_eq!(value["id_a"], "a3-tcp2");
-                assert_eq!(value["id_b"], "a3-ws2");
-            }
-        }
-    }
-    assert_eq!(superseded_count, 1, "exactly one superseded line: {raw}");
-    assert_eq!(normal_count, 1, "exactly one normal line: {raw}");
+    let record = wait_for_audit_record(&sink_path, "audit-3").await;
+    assert_eq!(record["superseded"], false);
+    assert_eq!(record["id_a"], "a3-tcp");
+    assert_eq!(record["id_b"], "a3-ws");
+    assert_eq!(record["reason"], "closed");
+    let raw = wait_for_audit_lines(&sink_path, 1).await;
+    assert_eq!(
+        raw.lines().count(),
+        1,
+        "a refused pair must not leave an audit line: {raw}"
+    );
 }

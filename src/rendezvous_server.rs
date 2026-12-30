@@ -1262,6 +1262,11 @@ impl RendezvousServer {
                     }
                 }
             }
+            // A token that is no command gets a definite answer; a connection
+            // that sends nothing (a readiness probe) still gets nothing.
+            Some(unknown) if !unknown.is_empty() => {
+                let _ = writeln!(res, "unknown command: {unknown}");
+            }
             _ => {}
         }
         res

@@ -380,8 +380,10 @@ challenged the draft plan; triage outcome, documented here for the record:
    (registrations, punch requests, online status) is unbuilt.
 3. **Abuse surface beyond the pair gate** — waiting-leg cap, per-IP quota
    key hooks, and the pair-id collision policy owed by the stage-4 residual
-   (the audit side is closed by the superseded line; the ring/metric side
-   still undercounts replaced pairs).
+   (the pair-id collision policy is closed by the park-time pair-id gate: a
+   second pair announcing the id of a live session is refused instead of
+   replacing its registry entry, so the ring and the metrics no longer
+   undercount a replaced pair).
 4. **Multi-instance operations** — instance label, health/readiness route,
    fleet-wide drain story.
 5. **Structural debt** — the `relay_server.rs` module split stays gated

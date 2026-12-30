@@ -154,3 +154,20 @@ fn console_always_use_relay_keeps_the_configured_relays() {
 
     let _ = server.child.kill();
 }
+
+/// A token that is no command is answered, so a typo is never read as an empty
+/// view; a readiness probe that sends nothing still gets nothing.
+#[test]
+fn an_unknown_command_is_answered_not_ignored() {
+    let mut server = start_hbbs();
+    let port = server.port;
+    assert_eq!(console(port, "help"), "unknown command: help");
+    assert_eq!(console(port, "?"), "unknown command: ?");
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port - 1)).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.is_empty(), "a silent probe got a reply: {reply}");
+
+    let _ = server.child.kill();
+}

@@ -123,7 +123,7 @@ cannot be changed at runtime except where noted.
 
 | Variable | Default | Description |
 |---|---|---|
-| `MAX_SESSIONS_PER_ID` | `0` | Concurrent relay‑pair cap per announced client ID (`0..=65535`). `0` disables the quota gate and keeps upstream behaviour. The cap gates new pair‑ups only — lowering it never cuts live sessions. A pair leg that announces an empty or over‑512‑byte ID is refused (counted denial). |
+| `MAX_SESSIONS_PER_ID` | `0` | Concurrent relay‑pair cap per announced client ID (`0..=65535`). `0` disables the quota gate and keeps upstream behaviour. The cap gates new pair‑ups only — lowering it never cuts live sessions. A pair leg that announces an over‑512‑byte ID is refused (counted denial). A leg that announces no ID at all — the first‑party controlled leg does exactly that — is no quota key: it neither counts nor refuses the pair. |
 | `HISTORY_CAPACITY` | `512` | Number of finished sessions kept in the in‑memory history ring (`0..=65535`). `0` disables recording. The ring is memory‑only and resets on restart. |
 | `METRICS_PORT` | `21120` | Port of the read‑only metrics listener. `0` disables the listener regardless of `METRICS_BIND`. An unparseable or out‑of‑range value falls back to `21120`. |
 | `METRICS_BIND` | `127.0.0.1` | Bind address of the metrics listener. The default keeps it loopback‑only; widening it is an explicit operator decision — put a reverse proxy with authentication in front. An unparseable value falls back to loopback. |
@@ -147,9 +147,12 @@ not point two relays at the same path (append ordering is per‑instance).
   clear text: they are the operational identity the loopback console shows
   as well; JSON‑escaped so a crafted id cannot forge lines). `duration_secs`
   — session duration. `bytes` — total relayed volume. `reason` — `closed`,
-  `killed` or `error`. `superseded` — `true` when a concurrent pair with the
-  same pair id replaced this session's registry entry while it relayed; the
-  memory ring skips such entries, but a persistent trail must not be
+  `killed` or `error`. `superseded` — `false` on every line the relay writes
+  today: the park-time pair-id gate refuses a pair announcing the id of a
+  live session, so a registry entry is never replaced. The field stays in
+  the contract as a defense-in-depth flag; a teardown that still finds a
+  foreign entry under its id records `true` instead of vanishing, because a
+  persistent trail must not be
   selectively erasable by a pair‑id‑reuse race.
 * Erasure: `history clear` wipes only the memory ring — **it does not touch
   the file**. Erasing persisted history means deleting the file (or applying
@@ -157,7 +160,7 @@ not point two relays at the same path (append ordering is per‑instance).
   announced IDs (device identifiers) even when addresses are redacted, so
   treat it as personal data with an operator‑owned retention policy. A built‑in
   TTL/rotation knob is a reserved hook, not implemented in V1.
-* Denials (quota/drain) are not audit‑file records; they are observable via
+* Denials (quota/drain/in_use) are not audit‑file records; they are observable via
   `rustdesk_relay_sessions_denied_total` and the warn lines.
 
 The metrics listener serves `GET /metrics` in Prometheus text format 0.0.4

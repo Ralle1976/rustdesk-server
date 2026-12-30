@@ -33,12 +33,14 @@ metrics, while denial `warn` lines are rate-limited per pair id (SPEC_WALL
 | Q5 | Console `quota` (bare) | replies with the configured cap and the per-ID active-pair ranking |
 | Q6 | Console `quota 2`, then `quota` | cap reads `2`; an out-of-range value (`65536`, `abc`) leaves the cap unchanged and answers the current state (fork convention) |
 | Q7 | Both legs of one pair announce the same ID | pair consumes **one** slot for that ID (distinct-ID join, one increment) |
-| Q8 | An announced ID that is empty or over the 512-byte bound | pair refused at the gate (counted denial, reason `quota`); `ACTIVE_PER_ID` never gains such a key (unit assert on map contents) |
+| Q8 | An announced ID that is over the 512-byte bound | pair refused at the gate (counted denial, reason `quota`); `ACTIVE_PER_ID` never gains such a key (unit assert on map contents) |
 | Q9 | Drain on; one pair attempt | exactly one denial counted as `rustdesk_relay_sessions_denied_total{reason="drain"} 1`; the quota gate is not evaluated (no `reason="quota"` increment) — the drain-before-quota gate order is observable in the labels |
 | Q10 | Two concurrent pair-ups announcing the same ID, cap `MAX_SESSIONS_PER_ID=1` (unit test drives the gate critical section) | at most one admission; `ACTIVE_PER_ID[id]` never exceeds `1` |
 | Q11 | `quota 1` while a client holds 3 live pairs, then `quota` | all 3 keep relaying; the ranking lists the ID above cap; a 4th pair attempt is denied |
 | Q12 | `MAX_SESSIONS_PER_ID=abc` or `70000` in the environment | start-up falls back to default `0` with one `warn`; relay behaves unlimited (see R5) |
-| Q13 | A pair ends after a later pair with the same client-chosen pair id replaced its `SESSIONS` entry | the ended pair still releases the slots it took; the replacement entry and its history stay untouched; after the replacement ends, `quota` no longer lists either ID (stage-4 fix) |
+| Q13 | A second pair announces the pair id of a live session (both legs) | both new legs closed without relaying a byte; no `SESSIONS`/`PEERS` entry and no quota slot for the refused pair; the live pair stays listed and keeps relaying; `denied_total{reason="in_use"}` counts one per refused leg; one rate-limited `warn` line per pair id; `kill <id>` closes the live pair and it reaches `history`; the id is admitted again once its session ended (pair-id gate) |
+| Q14 | A teardown finds a foreign `SESSIONS` entry under its pair id (unit test drives `finish_pair` directly) | the ended pair still releases the slots it took; the foreign entry stays; no history entry for the ended pair (defense in depth: unreachable through pair-up since Q13) |
+| Q15 | A pair whose controlled leg announces no ID at all — the first-party shape, upstream sends `RequestRelay { licence_key, uuid, ..Default::default() }` | the pair is admitted and relays; the absent ID is no quota key (`ACTIVE_PER_ID` gains no empty key, the `quota` view lists no empty ID); the other leg's announced ID is still the quota key; `denied_total{reason="quota"}` stays 0 |
 
 ## D — drain mode
 
@@ -122,7 +124,7 @@ compatible with upstream.
 | A4 | `AUDIT_SINK_REDACT=off` | clear leg addresses are written — the documented operator opt-out |
 | A5 | `AUDIT_SINK_REDACT=banana` | start-up falls back to `on` with one `warn`; with no `AUDIT_SINK_FILE` a set `AUDIT_SINK_REDACT` warns that the sink stays disabled |
 | A6 | `HISTORY_CAPACITY=0` with a sink file | the ring stays empty but the sink still records — the knobs are independent |
-| A7 | Pair-id reuse replaces the registry entry, the replaced pair ends | its audit line reads `superseded: true` with the pair's own announced IDs; the replacement's line stays `superseded: false` and untouched; the memory ring skips both ends for the replaced pair (stage-4 residual unchanged) |
+| A7 | A second pair announces the pair id of a live session, then the live pair ends | both refused legs closed; no audit line for the refused pair; the live pair's line is the only one and reads `superseded: false` with its own announced IDs and `reason` `closed` |
 | A8 | A pair id contains newline/control characters | the audit file stays one-intact-line-per-session (serde_json escaping), the announced IDs parse back exactly |
 | A9 | The sink path is unwritable (directory) | exactly one `warn` (latch), the relay keeps serving; a later successful write disarms the latch; a failure after a success warns again |
 | A9b | Concurrent session ends | every line lands intact (one line per end, no interleaving artifacts) |
@@ -157,6 +159,10 @@ Deterministic checks for the websocket keepalive on both servers (SPEC_WALL
 | C4 | Console stays responsive under load | commands answer while relay traffic ticks run (snapshot discipline of the existing `sessions` command preserved) |
 | C5 | Invalid args on the new commands (`quota abc`, `drain banana`, `history abc`) | each answers the current state — the fork's definite-answer convention, deliberately deviating from the silent upstream setters (`tb abc`), documented in SPEC_WALL §2.3 |
 | C6 | A pair id contains newline/control characters | `sessions` and `history` escape it (`\x..`), so no forged reply lines appear; the pair-up/denial log lines carry the escaped id (stage-4 fix) |
+| C7 | A token that is no command on either console (`help`, `?`, `session`) | `unknown command: <token>`, so a typo is not read as an empty view; a connection that sends nothing, or whitespace only, still gets no reply; the upstream setter `tb abc` stays silent (`tests/relay_unknown_command.rs`, `tests/console_always_use_relay.rs`) |
+| C8 | `kill` / `k` without a pair id | `usage: kill <uuid>` |
+| C9 | A session relays one burst and then stays silent | `sessions` and `usage` carry the bytes and a non-zero speed within 2 s: the accounting tick runs every second. At the former 3 s period the same check fails (`tests/relay_usage_cadence.rs`) |
+| C10 | `rustdesk-utils --help` | widest line at most 80 columns (`tests/utils_help_exit_code.rs`) |
 
 ## R — restart & environment
 
@@ -275,9 +281,10 @@ deployed by this stage.
 
 Stage-4 evidence (check id → where it is asserted):
 
-- Q13 — `relay_server::tests::reused_pair_id_still_releases_its_quota_slots`
-  and `relay_quota_console::reused_pair_id_releases_quota_slots` (real
-  binary: two live pairs share one pair id, both end, the ranking clears)
+- Q14 — `relay_server::tests::reused_pair_id_still_releases_its_quota_slots`
+  (the teardown path driven directly; since the pair-id gate no pair-up
+  can reach this state, the test pins the defense in depth). Q13 moved to
+  the pair-id gate record at the end of this file.
 - C6 — `relay_server::tests::console_views_escape_control_characters_in_pair_ids`
   (`sessions` and `history`); the four escaped log sites use the same tested
   `display_id` helper
@@ -308,7 +315,7 @@ Check id → where it is asserted:
   plus the whole integration suite running without `AUDIT_SINK_FILE`.
 - A2/A3/A7 — the three tests in `tests/relay_audit_sink.rs`: default
   redaction with ring independence (`HISTORY_CAPACITY=0`), `off` opt-out,
-  superseded truth on pair-id reuse.
+  refused pair-id reuse before the audit trail.
 - A4/A9/A9b — `from_env` parsing, the warn-latch flip/recover unit test, and
   the 8-thread concurrent-append unit test.
 - A8 — `audit_line_stays_one_json_object_for_hostile_ids` (newline, control
@@ -323,12 +330,13 @@ Check id → where it is asserted:
   green in the full suite.
 
 Honest notes: the 0600 mode applies to files the sink creates itself; an
-operator-managed file keeps its own mode. The superseded integration test
-(A7) proves the pairing leg's teardown ordering through the console quota
-answer (`a3-tcp2: 1`) instead of timing, so it is not racy on slow machines.
-The stage-4 cross-audit was NOT re-run for this slice; its findings are
-pre-dated by the new superseded-truth audit line, which the stage-5 record
-lists as the open follow-up this stage closes.
+operator-managed file keeps its own mode. The A7 integration test observes
+the refusal through the closed sockets and the console quota answer instead
+of timing, so it is not racy on slow machines (rewritten with the pair-id
+gate, see the last record in this file). The stage-4 cross-audit was NOT
+re-run for this slice; its findings are pre-dated by the audit line for a
+replaced session, which the park-time pair-id gate has since made
+unreachable.
 
 ## Verification record — Wave 6 slice 1 (hbbs metrics)
 
@@ -477,3 +485,148 @@ Honest notes:
   true and are the statement union described above; the third — the keepalive
   tests would survive a removed silence deadline — contradicts the mutation
   evidence: without `is_dead()` both go red.
+
+## Verification record — operator-surface fixes and the first-party relay session
+
+Date: 2026-12-30 · branch: `fleet/job-myai3b0j-c6e3ef` · base:
+`fleet/job-myaau9bv-d69289` (`e7f6fd4`). Nothing was merged, tagged, deployed
+or published; the chain waits for the owner's merge into `master`.
+
+Six operator-visible fixes on the fork's own surfaces — the loopback console,
+the relay log, the metrics exposition and the `rustdesk-utils` CLI. The first
+one is a **buyer-veto defect** this stage found and closed: the fork refused
+every real RustDesk relay session.
+
+| Surface | Before | After |
+|---|---|---|
+| a first-party relay session | **refused**: the upstream controlled leg announces no client id at all (`RequestRelay { licence_key, uuid, ..Default::default() }`), and the pair-up gate read that absent id as an invalid quota key, so every real session was closed as a quota violation before it relayed a byte | admitted and relaying; an absent id is no identity, not an abusive one, so it is no quota key — it neither counts nor refuses the pair; the other leg's announced id is still the quota key, and an over-bound id still refuses the pair |
+| a second pair announcing the id of a live session | replaced the registry entry: the running session vanished from `sessions`, survived `kill`, never reached `history` (only the audit file noted `superseded: true`) | refused: both legs closed, one rate-limited `warn` per pair id, `denied_total{reason="in_use"}` counts it, the live session keeps relaying and keeps its entry |
+| a quiet session's traffic numbers | the accounting ran only after a relay loop pass (one every 3 s), so a burst followed by silence showed `0.00MB 0kb/s` and `usage` did not list the session at all | the tick runs every second: the burst is visible within ~1 s |
+| a console token that is no command | silence — `session` was indistinguishable from an empty `sessions` view | `unknown command: <token>` on both consoles |
+| `kill` without a pair id | silence | `usage: kill <uuid>` |
+| `rustdesk-utils --help` | exit 1 (a usage error) and an 85-column help line | exit 0 and an 80-column help line; a missing or unknown command still exits 1 |
+
+The absent announced id also reads as `-` in the `history` line: it is now the
+normal case, and an empty column would look like a broken line.
+
+### The buyer-veto defect, and how it was found
+
+The gate reads the announced ids of both legs as quota keys. The upstream
+controlled leg sends `RequestRelay { licence_key, uuid, ..Default::default() }`
+— its `id` is empty (`rustdesk/src/server.rs`), while the controlling side
+sends the peer id (`rustdesk/src/client.rs`). The gate therefore refused
+every first-party pair. Reproduced against the real binary before the fix:
+
+```
+$ printf 'sessions' | nc 127.0.0.1 <port>      # the first-party pair
+(empty)
+rustdesk_relay_sessions_denied_total{reason="quota"} 1
+WARN [src/relay_server.rs:1156] Refused pair probe-1 from <host>: Quota gate
+```
+
+The fork's own suite hid it: every harness and unit test announces a
+non-empty id on both legs. After the fix the same probe reads
+`Relayrequest probe-1 ... got paired`, `denied_total{reason="quota"} 0`, and
+the `quota` view lists only the announced id.
+
+### Test evidence
+
+| Command | Result |
+|---|---|
+| `cargo test --locked --all-features --no-fail-fast` (Linux, cargo 1.101.0, rustc 1.101.0) | **135 passed, 0 failed, 0 ignored**: 38 hbbs lib unit, 56 hbbr unit, 41 real-binary integration across 23 files — 10 more than the 31 on the consolidated base, 5 of them in new files; no test removed |
+| `cargo clippy --locked --all-targets` | no new warning in a changed hunk (the 23 warnings in the fork's own files are pre-existing and outside the hunks) |
+| mutation check on the quota fix | the old gate restored (`valid_quota_key` with the empty-id rule and no skip) turns `relay_announced_id` red: the pair never becomes active |
+
+New checks, mapped to the acceptance ids above: Q13 (pair-id gate, both legs
+closed, the live pair keeps relaying, the id is admitted again after the
+session ended), Q14 (the ownership-checked teardown as defense in depth), Q15
+(the first-party pair: admitted, relaying, no empty quota key, no quota
+denial), C7 (an unknown token on both consoles, a silent probe stays silent,
+`tb abc` stays silent), C8 (`kill` without a pair id), C9 (the live traffic
+columns within 2 s), C10 (the help's widest line at most 80 columns).
+
+### Live proof (rendered, inspected)
+
+A real `hbbr` process was driven over the real wire protocol — a framed
+protobuf `RequestRelay` on the relay port in the first-party shape, a 256 KiB
+burst relayed between the two legs, the loopback console, `GET /metrics` and
+the JSONL audit file. The capture (console, metrics, audit line, relay log)
+was rendered to one PNG and inspected: no clipping, no overlap, no
+placeholder. The machine's private address and the build directory are shown
+as `<host>` and `<worktree>` in the artifact; every other character is the
+server's own output. It shows the first-party pair live
+(`vp-session-1: <host>:60790 <-> <host>:60774`), the burst arriving on the
+other leg (262144 bytes sent and received), the live view after the
+accounting tick (`1s 0.25MB 2095kb/s`), `unknown command: session`,
+`usage: kill <uuid>`, the `quota` view listing only `office-pc: 1`, the
+refusal of the second pair (socket closed by the relay: yes) with the live
+session untouched, `denied_total{reason="in_use"} 1` next to
+`denied_total{reason="quota"} 0`, the history line with `- <-> office-pc` and
+one audit line with `"id_a":""`.
+
+### Client-compatibility check
+
+The pair-id gate refuses a pair id that a live session owns, so it can only
+break a client that reuses one pair id across two live sessions. Checked
+against the upstream client source (`rustdesk/rustdesk`, master, read on
+2026-12-30): the controlling side draws `Uuid::new_v4()` **inside** its
+request-retry loop (`client.rs`) and hands that id to its relay leg, and the
+controlled side only echoes the id it received (`rendezvous_mediator.rs`).
+Every relay attempt therefore carries a fresh pair id and the two legs of one
+session share it — the pair path, not the park path. The upstream console
+command sets were read the same way: every upstream `hbbr` and `hbbs` console
+command still has its own arm in this fork, so no upstream command can fall
+into the new `unknown command` answer.
+
+### Lock-order note
+
+The park-time gate reads `SESSIONS` while the `PEERS` guard is held, so the
+order `PEERS → SESSIONS` is new. Every other path takes one registry lock at
+a time — `kill_session` releases the `SESSIONS` guard at the end of its
+`let` statement before it takes `PEERS`, and `finish_pair` scopes the
+`SESSIONS` write to a block that ends before `release_pair_ids` takes
+`ACTIVE_PER_ID`. The relay loop runs after the `PEERS` guard is dropped, so
+it never holds `PEERS`. No path takes `SESSIONS` while holding `PEERS`, and
+no path takes `PEERS` while holding `SESSIONS`: there is no cycle.
+
+### Second opinion
+
+An independent reviewer read the diff, the surrounding code, the docs and the
+upstream client and server implementations, and ran the touched tests. It
+found no deadlock, no use-after-move, no guard held across a long await in
+the relay path, and correct `utils.rs` exit paths. Its findings that this
+stage acted on: the absent-id quota denial (closed above), the lock-order
+invariant in the comment and in SPEC_WALL (§2.2) phrased more strongly than
+the code guarantees (rephrased), the idle-timeout granularity that the
+shorter tick changes (now documented in the CHANGELOG), the dangling
+"verification record at the end of this file" pointer (this section), and
+three tests whose assertions were weaker than their claims (the rate-limit
+count, the help width and the traffic cadence). Its remaining notes are
+recorded here as accepted: the empty announced id is no quota key, so a pair
+that announces none on both legs is untracked by the quota — the announced id
+is client-chosen and opaque, so a client that wants to escape the quota can
+pick a fresh id anyway.
+
+### Honest notes
+
+- The client-compatibility check reads upstream `master` as of 2026-12-30. A
+  future client that reused a pair id across two live sessions would be
+  refused instead of silently hijacking the running session — a refusal is
+  the safer of the two, but it is a behavior change for such a client.
+- The refusal is a socket close, the same client-facing outcome as an
+  invalid-key close. The client sees a failed relay attempt, not an error
+  message.
+- The 1 s tick trades a little more CPU per quiet session for live traffic
+  numbers, and it enforces the unchanged 30 s idle timeout within one second
+  instead of within three.
+- The suite ran on Linux only, and the live capture ran on one machine over
+  loopback. Nothing here was checked against a Windows host.
+- The pair-id gate and the `unknown command` answer the fork's own behavior;
+  neither changes the wire protocol between the client and the relay.
+- `reload-geo(rg)` is listed in the `hbbs` help but has no command arm — an
+  upstream inconsistency, now visible as `unknown command: rg` instead of
+  silence. Implementing it is an upstream feature gap and stays out of this
+  slice.
+- `relay_server.rs` is far over the file-size guideline. The module split is
+  gated on the upstream PR sync (#758/#764/#765) by the roadmap, so this
+  stage did not touch it.

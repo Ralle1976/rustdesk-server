@@ -32,13 +32,17 @@ operator experience. (A future web console, if ever built, must re-pass the
   answers the current state (Wave 5 commands, Wave 4's `kill`
   `true`/`false`). Fork convention again: upstream setters and unparseable
   arguments are silent (`tb abc` produces no output). An operator must
-  always learn what the server decided.
+  always learn what the server decided. A token that is no command answers
+  `unknown command: <token>` on both consoles; a connection that sends
+  nothing (a readiness probe) still gets nothing.
 - **Line formats:** stable column order, space-separated, consistent decimal
   formatting (`{:.2}MB`, `{kb/s}kb/s` as today). The `history` line is a
   strict superset of the `sessions` line so an operator learns one shape.
 - **Escaping:** client-chosen text (announced IDs and pair ids) is opaque and
   escaped (`\x..` for control characters, `\\` for backslash) before it
-  reaches a reply line; a crafted id must never forge an extra line.
+  reaches a reply line; a crafted id must never forge an extra line. An
+  announced ID the client did not send reads as `-`: the first-party
+  controlled leg announces none, and an empty column would look broken.
 - **Numbers:** plain ASCII digits, SI-friendly suffixes as in the existing
   commands (no locale formatting).
 - **Errors:** one `warn` log line per denied action; console replies stay

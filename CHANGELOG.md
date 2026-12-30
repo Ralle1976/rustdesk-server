@@ -13,6 +13,43 @@ documented here, newest first.
 
 ### Fixed
 
+- hbbr: a first-party relay session is admitted again. The upstream controlled
+  leg announces no client ID at all (`RequestRelay { licence_key, uuid,
+  ..Default::default() }`), and the pair-up gate read that absent ID as an
+  invalid quota key, so every real RustDesk relay session was refused as a
+  quota violation before it relayed a byte. An absent ID is no identity, not
+  an abusive one: it is no quota key, so it neither counts nor refuses the
+  pair. The other leg's announced ID is still the quota key, and an over-bound
+  ID still refuses the pair. The `history` line reads an announced ID the
+  client did not send as `-`.
+- hbbr: a second relay pair announcing the pair id of a live session is
+  refused instead of replacing its registry entry. The reused pair id used to
+  make the running session vanish from `sessions`, survive `kill <id>` and go
+  missing from `history` (only the audit file noted `superseded: true`). Both
+  new legs are closed, one rate-limited `warn` line is written per pair id and
+  `rustdesk_relay_sessions_denied_total{reason="in_use"}` counts the refusals.
+  The first-party client draws a fresh UUID v4 for every relay attempt on the
+  controlling side (upstream `client.rs`: `Uuid::new_v4()` inside the request
+  retry loop) and the controlled side only echoes that id (upstream
+  `rendezvous_mediator.rs`), so no legitimate session is refused; the id is
+  free again once its session ended.
+- hbbr: `sessions` and `usage` follow a session that has gone quiet. The
+  traffic accounting only ran after a relay loop pass and a quiet session got
+  one every three seconds, so a burst followed by silence showed
+  `0.00MB 0kb/s` for up to three seconds and `usage` did not list the session
+  at all. The tick runs every second now. The idle timeout stays 30 s: the
+  shorter tick only makes it fire within one second instead of within three.
+- hbbs/hbbr console: a token that is no command answers
+  `unknown command: <token>` instead of nothing, so `session` is no longer
+  indistinguishable from an empty `sessions` view. A connection that sends
+  nothing still gets nothing, and the upstream setters keep their documented
+  silence (`tb abc`).
+- hbbr: `kill` without a pair id answers `usage: kill <uuid>` instead of
+  nothing.
+- rustdesk-utils: the help fits an 80-column terminal (the `doctor` line was
+  85 columns wide).
+- rustdesk-utils: `-h`, `--help` and `help` exit 0 instead of 1; a missing or
+  unknown command still exits 1.
 - hbbs/hbbr: an idle websocket leg is no longer closed by a fixed 30 s read
   deadline, so a client that connects without sending application data stops
   reconnecting in a loop (upstream #704). A quiet leg is pinged every
@@ -24,7 +61,8 @@ documented here, newest first.
 - hbbr: a relay pair whose client-chosen pair id was reused by a concurrent
   pair no longer leaks its per-ID quota slots. The single teardown path
   releases the ended pair's own slots while leaving the replacement's entry
-  and history untouched.
+  and history untouched. (The fix of the stage-4 cross-audit; since the
+  pair-id gate above, a live pair id is no longer re-paired at all.)
 - hbbr: relay pair ids are escaped before they reach the `sessions` and
   `history` console replies and the pair-up/denial log lines, so a crafted
   pair id cannot forge extra console or log lines.
@@ -76,9 +114,10 @@ documented here, newest first.
   with owner-only permissions. Leg addresses are redacted by default
   (`AUDIT_SINK_REDACT=off` writes them in clear text — an explicit operator
   decision); announced IDs stay as the operational identity, JSON-escaped so
-  a crafted id cannot forge lines. A pair whose registry entry was replaced
-  by a reused pair id still gets a truthful `superseded: true` line instead
-  of vanishing from a persistent trail. The in-memory history ring is
+  a crafted id cannot forge lines. The `superseded` field keeps the trail
+  truthful if a teardown ever finds a foreign entry under its pair id; the
+  pair-id gate makes that unreachable today, so lines carry `false`. The
+  in-memory history ring is
   untouched (`HISTORY_CAPACITY=0` does not disable the sink), the reserved
   sink-trait seam keeps later sinks (SQLite, syslog) startable.
 - hbbr: a per-ID relay quota (`MAX_SESSIONS_PER_ID`, off by default) that caps
