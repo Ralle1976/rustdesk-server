@@ -179,4 +179,36 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn keeps_domain_entries_of_issue_757() {
+        // #757: a domain relay server has to survive parsing even when it does
+        // not resolve at startup. Validation used to go through ToSocketAddrs,
+        // which dropped every domain and left relay-servers=[] behind.
+        assert_eq!(
+            get_servers("foo.bar.tld:21117", "relay-servers"),
+            vec!["foo.bar.tld:21117"]
+        );
+        assert_eq!(
+            get_servers("1.2.3.4:21117,[2001:db8::1]:21117", "relay-servers"),
+            vec!["1.2.3.4:21117", "[2001:db8::1]:21117"]
+        );
+        for invalid in [
+            "",
+            "   ",
+            ":21117",
+            "foo.bar.tld:",
+            "foo.bar.tld:0",
+            "foo.bar.tld:abc",
+            "foo.bar.tld:21117:9",
+            "foo bar.tld:21117",
+            "foo\tbar.tld:21117",
+            "foo\u{0}bar.tld:21117",
+        ] {
+            assert!(
+                get_servers(invalid, "relay-servers").is_empty(),
+                "expected invalid server address: {invalid:?}"
+            );
+        }
+    }
 }
