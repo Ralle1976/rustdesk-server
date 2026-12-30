@@ -112,6 +112,7 @@ impl Default for Liveness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbb_common::tokio;
 
     #[test]
     fn parse_ms_keeps_positive_values_and_rejects_everything_else() {
@@ -133,5 +134,21 @@ mod tests {
     fn clamp_silence_does_not_wrap_on_a_huge_ping_interval() {
         assert_eq!(clamp_silence(1 << 63, 30_000), u64::MAX);
         assert_eq!(clamp_silence(u64::MAX, 30_000), u64::MAX);
+    }
+
+    // The saturated clamp only helps if the interval also survives the
+    // runtime: a far-future probe must neither fire nor panic.
+    #[tokio::test]
+    async fn a_huge_interval_neither_fires_nor_panics() {
+        PING_INTERVAL_MS.store(u64::MAX, Ordering::SeqCst);
+        SILENCE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+        let liveness = Liveness::default();
+        assert!(!liveness.is_dead());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), liveness.tick())
+                .await
+                .is_err(),
+            "a u64::MAX ping interval must not tick within 50 ms"
+        );
     }
 }
