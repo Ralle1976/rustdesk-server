@@ -25,33 +25,45 @@ static SILENCE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_SILENCE_TIMEOUT_MS
 /// keeps the documented default with one warn line.
 pub fn load_from_env() {
     let ping = env_ms("WS_PING_INTERVAL_MS", DEFAULT_PING_INTERVAL_MS);
-    let mut silence = env_ms("WS_SILENCE_TIMEOUT_MS", DEFAULT_SILENCE_TIMEOUT_MS);
-    // A leg that may stay silent for less than two probes would be dropped
-    // before it could answer the first one.
-    if silence < ping * 2 {
-        let clamped = ping * 2;
+    let silence = env_ms("WS_SILENCE_TIMEOUT_MS", DEFAULT_SILENCE_TIMEOUT_MS);
+    let clamped = clamp_silence(ping, silence);
+    if clamped != silence {
         log::warn!("WS_SILENCE_TIMEOUT_MS={silence} is below twice WS_PING_INTERVAL_MS={ping}, using {clamped}");
-        silence = clamped;
     }
     HANDSHAKE_TIMEOUT_MS.store(
         env_ms("WS_HANDSHAKE_TIMEOUT_MS", DEFAULT_HANDSHAKE_TIMEOUT_MS),
         Ordering::SeqCst,
     );
     PING_INTERVAL_MS.store(ping, Ordering::SeqCst);
-    SILENCE_TIMEOUT_MS.store(silence, Ordering::SeqCst);
+    SILENCE_TIMEOUT_MS.store(clamped, Ordering::SeqCst);
 }
 
 fn env_ms(name: &str, default: u64) -> u64 {
     match get_arg_opt(name) {
         None => default,
-        Some(raw) => match raw.parse::<u64>() {
-            Ok(value) if value > 0 => value,
-            _ => {
+        Some(raw) => match parse_ms(&raw) {
+            Some(value) => value,
+            None => {
                 log::warn!("Invalid {name}={raw}, falling back to the default {default}");
                 default
             }
         },
     }
+}
+
+/// A positive number of milliseconds; zero and anything else is not a value.
+fn parse_ms(raw: &str) -> Option<u64> {
+    match raw.parse::<u64>() {
+        Ok(value) if value > 0 => Some(value),
+        _ => None,
+    }
+}
+
+/// A leg that may stay silent for less than two probes would be dropped
+/// before it could answer the first one. Twice the interval saturates: an
+/// interval near the top of the range must not wrap the timeout below it.
+fn clamp_silence(ping: u64, silence: u64) -> u64 {
+    silence.max(ping.saturating_mul(2))
 }
 
 /// Deadline for completing the websocket upgrade; slowloris protection.
@@ -87,5 +99,32 @@ impl Liveness {
     pub fn is_dead(&self) -> bool {
         self.last_inbound.elapsed()
             >= Duration::from_millis(SILENCE_TIMEOUT_MS.load(Ordering::SeqCst))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ms_keeps_positive_values_and_rejects_everything_else() {
+        assert_eq!(parse_ms("1"), Some(1));
+        assert_eq!(parse_ms("15000"), Some(15_000));
+        for raw in ["0", "", "-1", "1.5", "15s", " 15000", "18446744073709551616"] {
+            assert_eq!(parse_ms(raw), None, "{raw:?} must fall back to the default");
+        }
+    }
+
+    #[test]
+    fn clamp_silence_raises_a_short_timeout_and_keeps_a_long_one() {
+        assert_eq!(clamp_silence(15_000, 10_000), 30_000);
+        assert_eq!(clamp_silence(15_000, 30_000), 30_000);
+        assert_eq!(clamp_silence(15_000, 45_000), 45_000);
+    }
+
+    #[test]
+    fn clamp_silence_does_not_wrap_on_a_huge_ping_interval() {
+        assert_eq!(clamp_silence(1 << 63, 30_000), u64::MAX);
+        assert_eq!(clamp_silence(u64::MAX, 30_000), u64::MAX);
     }
 }
