@@ -1,4 +1,5 @@
 use clap::App;
+mod audit_sink;
 mod common;
 mod metrics_listener;
 mod relay_server;

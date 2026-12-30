@@ -86,12 +86,21 @@ its reason to exist.
   cross-audit fixed quota slot release on pair-id reuse and escaped pair ids
   on the console/log surfaces. Merge, tag and upstream sync stay
   `waiting_go`.
-- **Wave 6 slice 1:** hbbs observability: the reserved `rustdesk_hbbs_*`
+- **Wave 6 slices 1–5:** hbbs observability: the reserved `rustdesk_hbbs_*`
   namespace on a loopback `GET /metrics` endpoint
   (`HBBS_METRICS_PORT`/`HBBS_METRICS_BIND`) — registration, punch-hole and
-  relay-request counters by outcome plus online-status lookups. Implemented
-  on `fleet/job-mxz8ok5m-d75409`, **not merged**; the upstream hunks
-  (#758/#764/#765) are untouched (see `docs/wave-6-rustdesk-server.md`).
+  relay-request counters by outcome plus online-status lookups, later joined
+  by the shared listener transport, the `DISABLE_UPDATE_CHECK` opt-out, the
+  `peers_online` gauge and the offline test harness. On `master`
+  (`e6f5b2d` … `f85a083`); the upstream hunks (#758/#764/#765) are untouched
+  (see `docs/wave-6-rustdesk-server.md`).
+- **Wave 6 audit sink:** persistent audit trail — `AuditSink`
+  trait seam + JSONL `FileSink` (`AUDIT_SINK_FILE`, `AUDIT_SINK_REDACT`),
+  redacted leg addresses by default, superseded-truth lines for pair-id
+  reuse, JSONL contract in `DESIGN.md`, SPEC_WALL §6 amendment, acceptance
+  checks A1–A10. Built on `fleet/job-mxx9h96r-ded7b0`, consolidated onto
+  `master` `f85a083` on `fleet/job-myaau9bv-d69289`; the merge into
+  `master` is pending.
 
 ---
 
