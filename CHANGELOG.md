@@ -13,6 +13,14 @@ documented here, newest first.
 
 ### Fixed
 
+- hbbs/hbbr: an idle websocket leg is no longer closed by a fixed 30 s read
+  deadline, so a client that connects without sending application data stops
+  reconnecting in a loop (upstream #704). A quiet leg is pinged every
+  `WS_PING_INTERVAL_MS` (15 s) and dropped only when it stays silent past
+  `WS_SILENCE_TIMEOUT_MS` (30 s); the pre-handshake deadline stays strict
+  (`WS_HANDSHAKE_TIMEOUT_MS`, 30 s) and raw TCP legs keep their deadlines.
+- hbbr: a websocket control frame that arrives before the relay request no
+  longer ends the leg's wait for that request.
 - hbbr: a relay pair whose client-chosen pair id was reused by a concurrent
   pair no longer leaks its per-ID quota slots. The single teardown path
   releases the ended pair's own slots while leaving the replacement's entry

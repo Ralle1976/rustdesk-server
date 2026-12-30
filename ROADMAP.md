@@ -37,25 +37,27 @@ its reason to exist.
 
 ---
 
-## 2. Honest product state (validated 2026-12-10)
+## 2. Honest product state (validated 2026-12-30)
 
 - **What carries:** hbbs/hbbr run upstream-compatible, `cargo test --locked
-  --all-features` is green at 71/71 on `master` (54 unit + 17 real-binary
-  integration tests) and at 85/85 on the Wave 6 slice-1 branch, clippy clean
-  in changed hunks, zero-leak gates green. The relay has a live view
-  (`sessions`), per-session control (`kill`), a per-ID quota, a
-  drain mode, a bounded session history and a loopback `GET /metrics`
-  endpoint on the loopback console — the four Wave 5 guardrails are
-  implemented and verified, and the stage-4 cross-audit hardened quota slot
-  release on pair-id reuse plus pair-id escaping on the console and log
-  lines (see `docs/ACCEPTANCE_TESTS.md`). Wave 6 slice 1 adds the matching
-  `rustdesk_hbbs_*` endpoint on hbbs: registrations, punch-hole and relay
-  requests by outcome, online-status lookups.
+  --all-features` is green at 101/101 on `master` and at 122/122 on the
+  consolidated branch `fleet/job-myaau9bv-d69289` (37 lib + 54 hbbr unit +
+  31 real-binary integration tests), clippy clean in changed hunks,
+  zero-leak gates green. The relay has a live view (`sessions`),
+  per-session control (`kill`), a per-ID quota, a drain mode, a bounded
+  session history, a persistent audit sink and a loopback `GET /metrics`
+  endpoint — the four Wave 5 guardrails are implemented and verified, and
+  the stage-4 cross-audit hardened quota slot release on pair-id reuse plus
+  pair-id escaping on the console and log lines (see
+  `docs/ACCEPTANCE_TESTS.md`). hbbs has the matching `rustdesk_hbbs_*`
+  endpoint — registrations, punch-hole and relay requests by outcome,
+  online-status lookups and the `peers_online` gauge — served by the same
+  listener transport as the relay's. An idle websocket leg is probed instead
+  of dropped on both servers (SPEC_WALL §7).
 - **Where it is still short:** the release tag `1.1.17` and the upstream PR
   sync (#758/#764/#765) remain `waiting_go`; the Tier 3 hooks (per-IP quota
-  key, waiting-leg cap, history file sink, persistent history)
-  are reserved but unbuilt, and hbbs metrics are counters only — no gauges,
-  and the hbbr and hbbs listeners do not share a transport yet.
+  key, waiting-leg cap, persistent history) are reserved but unbuilt; the
+  websocket timing knobs have no upper bound — an open operator decision.
 - **Schieflage (being corrected by this blueprint):** the fork accumulated
   waves of features without a frozen spec wall; `relay_server.rs` and
   `rendezvous_server.rs` remain upstream-sized single modules (~2.2k/~1.7k
@@ -94,6 +96,14 @@ its reason to exist.
   `peers_online` gauge and the offline test harness. On `master`
   (`e6f5b2d` … `f85a083`); the upstream hunks (#758/#764/#765) are untouched
   (see `docs/wave-6-rustdesk-server.md`).
+- **Wave 6 websocket keepalive:** an idle websocket leg is pinged instead of
+  closed by a fixed read deadline (upstream #704), on hbbs and hbbr —
+  `WS_PING_INTERVAL_MS`, `WS_SILENCE_TIMEOUT_MS`, `WS_HANDSHAKE_TIMEOUT_MS`;
+  SPEC_WALL §7, acceptance checks W1–W9. Built on
+  `fleet/job-mxybd7k9-07ec28`, consolidated with the #757 regression test
+  (`fleet/job-mxybw9dd-fc7825`) and the #712 frame-survival coverage
+  (`fleet/job-mxycs0xy-ec7bc8`) onto `master` `f85a083` on
+  `fleet/job-myaau9bv-d69289`; the merge into `master` is pending.
 - **Wave 6 audit sink:** persistent audit trail — `AuditSink`
   trait seam + JSONL `FileSink` (`AUDIT_SINK_FILE`, `AUDIT_SINK_REDACT`),
   redacted leg addresses by default, superseded-truth lines for pair-id
@@ -136,10 +146,11 @@ enterprise-blueprint mandate:
 
 - `MAX_SESSIONS_PER_IP` (quota key: source address) and a waiting-leg cap —
   reserved env names, not accepted until implemented.
-- JSONL/file sink for history with a documented redaction policy.
-- `rustdesk_hbbs_*` metric namespace — reserved here, built in Wave 6 slice 1
-  (registrations, punch and relay requests, online-status lookups; counters
-  only).
+- JSONL/file sink for finished sessions with a documented redaction policy —
+  built in Wave 6 as the audit sink (`AUDIT_SINK_FILE`, `AUDIT_SINK_REDACT`).
+- `rustdesk_hbbs_*` metric namespace — reserved here, built in Wave 6
+  slices 1–5 (registrations, punch and relay requests, online-status
+  lookups; counters plus the label-free `peers_online` gauge).
 - Protocol-level quota rejection message (instead of socket close) once
   coordinated with upstream clients.
 - Persistent history (SQLite) — only if a real forensics need appears; the
@@ -147,7 +158,8 @@ enterprise-blueprint mandate:
 - Config-reload hook (SIGHUP or console `reload`) re-reading start-up env
   knobs without a restart.
 - History/metrics sink trait so syslog/OTLP/HTTP sinks attach without
-  touching relay logic (the file sink becomes one implementation of it).
+  touching relay logic — the `AuditSink` trait exists since the audit sink;
+  those further sinks are unbuilt.
 - Instance label (`instance`/`relay_id`) reserved so scrapes from several
   relay processes stay distinguishable at the aggregator.
 - Health/readiness route on the metrics listener for k8s-style deployments.
@@ -178,10 +190,11 @@ budget per slice: unit + one real-binary integration test, `cargo test
 
 - Module split `relay_server.rs` / `rendezvous_server.rs` — **gated on the
   upstream PRs (#758/#764/#765) landing**, so cherry-picks stay clean.
-- hbbs metrics slice on the reserved `rustdesk_hbbs_*` namespace — slice 1
-  (counters) is implemented on `fleet/job-mxz8ok5m-d75409`; still open: merge
-  the hbbr and hbbs listeners into one shared transport, and gauges once they
-  have a definition that identifies nobody.
+- Further hbbs gauges — only with a definition that identifies nobody (the
+  `rustdesk_hbbs_*` counters, the `peers_online` gauge and the shared
+  listener transport shipped as Wave 6 slices 1–5).
+- An upper bound for the websocket timing knobs; today any positive number
+  of milliseconds is accepted (SPEC_WALL §7).
 - Waiting-leg cap and per-IP quota key from the (B) hooks if abuse patterns
   demand them.
 - Upstream-PR follow-ups and tag `1.1.17` release whenever owner GO arrives.

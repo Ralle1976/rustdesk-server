@@ -128,6 +128,25 @@ compatible with upstream.
 | A9b | Concurrent session ends | every line lands intact (one line per end, no interleaving artifacts) |
 | A10 | Freshly created audit file (unix) | permissions `0600` (owner-only); an existing file keeps its mode |
 
+## W — websocket liveness (Wave 6)
+
+Deterministic checks for the websocket keepalive on both servers (SPEC_WALL
+§7). The integration test injects the timings through the environment
+(`WS_PING_INTERVAL_MS=100`, `WS_SILENCE_TIMEOUT_MS=400`,
+`WS_HANDSHAKE_TIMEOUT_MS=400`), so every check runs in seconds.
+
+| # | Check | Observable result |
+|---|---|---|
+| W1 | A websocket leg completes the upgrade and then sends nothing for 1.7 s, several silence windows (hbbr and hbbs) | the leg stays open and receives at least one `Ping`; any other frame fails the check |
+| W2 | A leg completes the upgrade and never answers a probe | closed within 3 s |
+| W3 | A connection that never sends an upgrade | closed within 3 s by the pre-handshake deadline |
+| W4 | A plain HTTP request without the upgrade headers | closed within 3 s |
+| W5 | hbbr and hbbs after W1–W4 | both processes are still running |
+| W6 | A `Ping` frame arrives on a relay leg before its `RequestRelay` | the leg keeps waiting for the request instead of ending |
+| W7 | `WS_SILENCE_TIMEOUT_MS` below twice `WS_PING_INTERVAL_MS` | raised to twice the interval; a longer value is kept |
+| W8 | A zero, empty, non-numeric or out-of-range timing value | not a value: the documented default is used |
+| W9 | A huge `WS_PING_INTERVAL_MS` | the raised silence deadline saturates at `u64::MAX` — no wrap, no panic |
+
 ## C — console & conventions (cross-feature)
 
 | # | Check | Observable result |
@@ -367,3 +386,55 @@ Honest notes:
 - The `offline` series has no integration check: hbbs answers `OFFLINE` only
   for a registered peer that has not refreshed for 30 s (`REG_TIMEOUT`), too
   slow for a test in this style. Its classification is covered by HM13.
+
+## Verification record — branch consolidation
+
+Date: 2026-12-30 · branch: `fleet/job-myaau9bv-d69289` · base: master
+`f85a083`. Nothing was merged, tagged, deployed or published; the chain waits
+for the owner's merge into `master`.
+
+Four fork branches were consolidated in one chain of merge commits, in this
+order: `fleet/job-mxybw9dd-fc7825` (#757 regression test),
+`fleet/job-mxycs0xy-ec7bc8` (#712 frame-survival coverage),
+`fleet/job-mxybd7k9-07ec28` (websocket keepalive, #704) and
+`fleet/job-mxx9h96r-ded7b0` (audit sink). The first three merges were clean.
+The fourth conflicted in five documentation files only (CHANGELOG, ROADMAP,
+this file, SPEC_WALL and an add/add on the Wave 6 note); each was resolved as
+the union of both sides, and the Wave 6 note keeps both handovers as sections
+of one document.
+
+Found and fixed while consolidating: the keepalive's silence clamp multiplied
+the ping interval by two unchecked — a panic in a debug build (`attempt to
+multiply with overflow`), a wrapped deadline in release — on a huge
+`WS_PING_INTERVAL_MS`. The clamp saturates now (W9, red → green). `Liveness`
+also gained the `Default` implementation clippy asks for.
+
+| Command | Observed result |
+|---|---|
+| `cargo test --locked --all-features --no-fail-fast` (Linux, cargo 1.101.0) | **122 passed, 0 failed, 0 ignored**: 37 hbbs lib unit, 54 hbbr unit, 31 real-binary integration — up from 101 on `master`; no test removed |
+| `cargo clippy --locked --all-features --all-targets` | 113 findings in 53 kinds, the identical multiset as on `master`: no finding in a changed hunk |
+| Mutation checks, sources restored byte-identical after each cycle | keepalive ping removed → W1 red on hbbr and hbbs (the idle leg is dropped as dead); silence deadline removed → W2 red on both; both removed → W1 red ("the server never probed the idle leg"); paired session bound lifted → `relay_session_bound` red; superseded audit line removed → A7 red. No other test moved. |
+| `git grep -n -E '^(<<<<<<<\|>>>>>>>) '` | no conflict marker; `Cargo.lock`, `Cargo.toml` and the `hbb_common` pin unchanged |
+| Zero-leak scan of every added line (1,892 lines) | clean: no secrets, no absolute local paths, no private IPs or hostnames, no personal data, no AI artifacts |
+
+Check id → where it is asserted:
+
+- W1–W5 — `ws_idle_keepalive::hbbr_keeps_an_idle_websocket_leg_alive` and
+  `ws_idle_keepalive::hbbs_keeps_an_idle_websocket_leg_alive` (real binaries)
+- W6 — `relay_server::ws_liveness_tests::control_frame_before_the_relay_request_keeps_the_leg_waiting`
+- W7, W9 — `common::ws::tests::clamp_silence_raises_a_short_timeout_and_keeps_a_long_one`,
+  `common::ws::tests::clamp_silence_does_not_wrap_on_a_huge_ping_interval`
+- W8 — `common::ws::tests::parse_ms_keeps_positive_values_and_rejects_everything_else`
+- The `warn` lines behind W7 and W8 are code, not asserted by a test.
+
+Honest notes:
+
+- The three timing knobs accept any positive number of milliseconds. Only the
+  overflow is fixed; an upper bound is an open operator decision.
+- The suite ran on Linux only. The host had no OpenSSL headers, so the build
+  used a user-space prefix (`OPENSSL_DIR`); nothing in the tree depends on
+  it, and no listener binary was started on the Windows build host.
+- `docs/fleet-job-mxybw9dd-fc7825.md`, a job note of the #757 branch, was
+  left out of the merge on purpose: a job handover, not project documentation.
+- The two upstream ports `fleet/job-mxxvi6sb-7df899/pr764` and `/pr765` were
+  not merged; the upstream sync stays `waiting_go`.

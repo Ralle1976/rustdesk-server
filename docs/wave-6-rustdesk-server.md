@@ -337,8 +337,8 @@ trail** — the gap the benchmark pins call "the first real customer pull".
 
 ### Key decisions (incl. critic triage)
 
-A Minimax critic (cross-family second opinion) challenged the draft plan;
-triage outcome, documented here for the record:
+A cross-family critic (a second opinion from another model family)
+challenged the draft plan; triage outcome, documented here for the record:
 
 - **Adopted**: superseded-truth audit lines for pair-id-reuse victims (the
   stage-4 residual's audit-side closure), 0600 on created audit files, a
@@ -390,3 +390,23 @@ triage outcome, documented here for the record:
 
 Nothing is merged, tagged or deployed by this stage; the release tag and
 the upstream PR sync remain `waiting_go`.
+
+### Consolidation onto `master` (2026-12-30)
+
+The fork branches Wave 6 produced were consolidated in one chain on
+`fleet/job-myaau9bv-d69289`, fast-forwardable over `master` `f85a083`:
+`fleet/job-mxybw9dd-fc7825` (#757 regression test),
+`fleet/job-mxycs0xy-ec7bc8` (#712 frame-survival coverage),
+`fleet/job-mxybd7k9-07ec28` (websocket keepalive, #704) and
+`fleet/job-mxx9h96r-ded7b0` (the audit sink above). This document was the
+only add/add conflict of the chain; both handovers survive as sections.
+
+- Found and fixed while consolidating: the keepalive's silence clamp
+  overflowed on a huge `WS_PING_INTERVAL_MS`. It saturates now (SPEC_WALL
+  §7, check W9).
+- The gap list above, read on the consolidated state: gap 2 is closed — the
+  hbbs metrics slices 1–5 are on `master` — and the audit side of gap 3 is
+  closed; gaps 1, 4 and 5 and the ring/metric side of gap 3 are open.
+- Gates and the open operator decision (an upper bound for the websocket
+  timing knobs): the verification record "branch consolidation" in
+  `docs/ACCEPTANCE_TESTS.md`.

@@ -393,3 +393,37 @@ future wave: the handover's Wave 6 gap list names the persistent audit trail
 - **Field list:** `ts` (Unix seconds), `uuid`, `a`, `b`, `id_a`, `id_b`,
   `duration_secs`, `bytes` (= `total_bits / 8`, the same conversion the
   metrics counter and the console history line use), `reason`, `superseded`.
+
+---
+
+## 7. WebSocket liveness (Wave 6)
+
+Upstream closed every post-handshake websocket leg with a fixed 30 s read
+deadline, so an idle but alive client reconnected in a loop
+(rustdesk/rustdesk-server#704). The contract:
+
+- **Pre-handshake stays strict.** A connection that does not complete the
+  upgrade within `WS_HANDSHAKE_TIMEOUT_MS` (default 30000) is closed, and a
+  request that is not an upgrade is refused. The slowloris guard in front of
+  the handshake is unchanged.
+- **A quiet leg is probed, not dropped.** Every `WS_PING_INTERVAL_MS`
+  (default 15000) without an inbound frame, hbbs and hbbr send a ping on the
+  websocket leg. Any inbound frame, a pong included, proves liveness.
+- **A silent leg is dropped.** A leg that sends nothing at all for
+  `WS_SILENCE_TIMEOUT_MS` (default 30000) is closed, so half-open connections
+  do not pile up. A value below twice the ping interval is raised to it;
+  twice the interval saturates instead of wrapping.
+- **Raw TCP legs are unchanged.** They keep their read deadlines, and a relay
+  session still ends after 30 s without traffic on either leg.
+- **Control frames are not requests.** On hbbr, a control frame that arrives
+  before the relay request keeps the leg waiting; it used to parse as an
+  empty request and drop the leg.
+- **Knob discipline.** The three values are read once at start-up. A
+  positive integer is taken as milliseconds; zero, unparseable and
+  out-of-range text falls back to the documented default with one `warn`
+  line. No client-protocol change: a ping is a standard websocket control
+  frame.
+- **Not covered.** An hbbs leg whose sink moved to the punch-hole flow can no
+  longer be pinged and keeps the plain read deadline.
+
+The checks are W1–W9 in `docs/ACCEPTANCE_TESTS.md`.
