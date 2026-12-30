@@ -403,38 +403,77 @@ this file, SPEC_WALL and an add/add on the Wave 6 note); each was resolved as
 the union of both sides, and the Wave 6 note keeps both handovers as sections
 of one document.
 
+That union is one of statements, not of lines. Where both sides described one
+status at different times — the test counts, hbbs metrics "reserved but
+unbuilt" against built, slice 1 "not merged" against on `master` — the newer
+statement replaced the older one. The audit sink's "stage 1" headings lost a
+name the hbbs metrics slices had taken as well, and its handover moved one
+heading level down when it became a section of the Wave 6 note. The merge was
+then read against each parent line by line. Of the five files it removed 6
+lines against the first parent (ROADMAP 4, this file 2) and 22 against the
+audit-sink parent (ROADMAP 12, this file 3, SPEC_WALL 2, the Wave 6 note 5);
+every one is one of those replacements, and no source file was touched by
+hand.
+
 Found and fixed while consolidating: the keepalive's silence clamp multiplied
 the ping interval by two unchecked — a panic in a debug build (`attempt to
 multiply with overflow`), a wrapped deadline in release — on a huge
 `WS_PING_INTERVAL_MS`. The clamp saturates now (W9, red → green). `Liveness`
-also gained the `Default` implementation clippy asks for.
+also gained the `Default` implementation clippy asks for, and a test pins the
+runtime side of that extreme: with a `u64::MAX` interval the probe timer
+neither fires nor panics.
 
 | Command | Observed result |
 |---|---|
-| `cargo test --locked --all-features --no-fail-fast` (Linux, cargo 1.101.0) | **122 passed, 0 failed, 0 ignored**: 37 hbbs lib unit, 54 hbbr unit, 31 real-binary integration — up from 101 on `master`; no test removed |
+| `cargo test --locked --all-features --no-fail-fast` (Linux, cargo 1.101.0) | **124 passed, 0 failed, 0 ignored**: 38 hbbs lib unit, 55 hbbr unit, 31 real-binary integration — up from 101 on `master`; no test removed |
 | `cargo clippy --locked --all-features --all-targets` | 113 findings in 53 kinds, the identical multiset as on `master`: no finding in a changed hunk |
-| Mutation checks, sources restored byte-identical after each cycle | keepalive ping removed → W1 red on hbbr and hbbs (the idle leg is dropped as dead); silence deadline removed → W2 red on both; both removed → W1 red ("the server never probed the idle leg"); paired session bound lifted → `relay_session_bound` red; superseded audit line removed → A7 red. No other test moved. |
+| Mutation checks, six cycles, sources restored byte-identical after each | keepalive ping removed → W1 red on hbbr and hbbs (the idle leg is dropped as dead); silence deadline removed → W2 red on both; both removed → W1 red ("the server never probed the idle leg"); paired session bound lifted → `relay_session_bound` red; superseded audit line removed → A7 red; pre-pair relay request bound lifted → `relay_frame_survival` red ("hbbr kept the connection open"); probe timer made immediate → W9 red ("must not tick within 50 ms"). No other test moved. |
 | `git grep -n -E '^(<<<<<<<\|>>>>>>>) '` | no conflict marker; `Cargo.lock`, `Cargo.toml` and the `hbb_common` pin unchanged |
-| Zero-leak scan of every added line (1,892 lines) | clean: no secrets, no absolute local paths, no private IPs or hostnames, no personal data, no AI artifacts |
+| Zero-leak scan of every added line (1,952 lines) | clean: no secrets, no absolute local paths, no private IPs or hostnames, no personal data, no AI artifacts |
 
 Check id → where it is asserted:
 
 - W1–W5 — `ws_idle_keepalive::hbbr_keeps_an_idle_websocket_leg_alive` and
   `ws_idle_keepalive::hbbs_keeps_an_idle_websocket_leg_alive` (real binaries)
 - W6 — `relay_server::ws_liveness_tests::control_frame_before_the_relay_request_keeps_the_leg_waiting`
-- W7, W9 — `common::ws::tests::clamp_silence_raises_a_short_timeout_and_keeps_a_long_one`,
-  `common::ws::tests::clamp_silence_does_not_wrap_on_a_huge_ping_interval`
+- W7 — `common::ws::tests::clamp_silence_raises_a_short_timeout_and_keeps_a_long_one`
+- W9 — `common::ws::tests::clamp_silence_does_not_wrap_on_a_huge_ping_interval`,
+  `common::ws::tests::a_huge_interval_neither_fires_nor_panics`
 - W8 — `common::ws::tests::parse_ms_keeps_positive_values_and_rejects_everything_else`
 - The `warn` lines behind W7 and W8 are code, not asserted by a test.
 
 Honest notes:
 
 - The three timing knobs accept any positive number of milliseconds. Only the
-  overflow is fixed; an upper bound is an open operator decision.
+  overflow is fixed. An upper bound is an open operator decision, and so is a
+  lower one: `WS_PING_INTERVAL_MS=1` probes every millisecond and drops a leg
+  that answers slower than the clamped 2 ms.
+- `FileSink::record` opens and writes the audit file synchronously on the
+  calling thread: one small append per finished session, on the tokio worker
+  that tears the session down. That is deliberate (an operator can rotate the
+  file under a running relay) and fine on a local disk; on a slow network
+  file system every session end would stall that worker.
 - The suite ran on Linux only. The host had no OpenSSL headers, so the build
   used a user-space prefix (`OPENSSL_DIR`); nothing in the tree depends on
   it, and no listener binary was started on the Windows build host.
 - `docs/fleet-job-mxybw9dd-fc7825.md`, a job note of the #757 branch, was
   left out of the merge on purpose: a job handover, not project documentation.
 - The two upstream ports `fleet/job-mxxvi6sb-7df899/pr764` and `/pr765` were
-  not merged; the upstream sync stays `waiting_go`.
+  not merged; the upstream sync stays `waiting_go`. Each conflicts with the
+  consolidated state: pr764 (a failed registration stays retryable) in
+  `src/peer.rs` and `tests/register_pk_response.rs`, pr765 (the frame-survival
+  inputs through the relay path) in `tests/relay_frame_survival.rs` and
+  `tests/relay_session_bound.rs`. What pr764 fixes is on this branch in the
+  fork's own implementation — a registration is published only after it was
+  persisted, and `register_pk_requests_are_answered_explicitly` covers the
+  failed write and the retry — and what pr765 asserts is covered by the
+  frame-survival test (the pre-pair bound cycle above).
+- Second opinion: a cross-family review as 25 calibrated yes/no questions
+  over the merge diffs, the sources and the documents. The open-ended reviews
+  before it returned nothing: two reviewer workers of other model families did
+  not start, and a reasoning model gave no answer on four attempts.
+  The four control questions were answered correctly. Of 18 defect claims 15
+  scored below 0.05. Of the other three, the two "removed lines" claims are
+  true and are the statement union described above; the third — the keepalive
+  tests would survive a removed silence deadline — contradicts the mutation
+  evidence: without `is_dead()` both go red.

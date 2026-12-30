@@ -399,7 +399,10 @@ The fork branches Wave 6 produced were consolidated in one chain on
 `fleet/job-mxycs0xy-ec7bc8` (#712 frame-survival coverage),
 `fleet/job-mxybd7k9-07ec28` (websocket keepalive, #704) and
 `fleet/job-mxx9h96r-ded7b0` (the audit sink above). This document was the
-only add/add conflict of the chain; both handovers survive as sections.
+only add/add conflict of the chain; both handovers survive as sections. The
+status lines the two sides had written at different times were reconciled to
+the newer statement, which removed nothing that was not replaced (the
+verification record "branch consolidation" counts the removed lines).
 
 - Found and fixed while consolidating: the keepalive's silence clamp
   overflowed on a huge `WS_PING_INTERVAL_MS`. It saturates now (SPEC_WALL
@@ -407,6 +410,6 @@ only add/add conflict of the chain; both handovers survive as sections.
 - The gap list above, read on the consolidated state: gap 2 is closed — the
   hbbs metrics slices 1–5 are on `master` — and the audit side of gap 3 is
   closed; gaps 1, 4 and 5 and the ring/metric side of gap 3 are open.
-- Gates and the open operator decision (an upper bound for the websocket
-  timing knobs): the verification record "branch consolidation" in
+- Gates and the open operator decision (upper and lower bounds for the
+  websocket timing knobs): the verification record "branch consolidation" in
   `docs/ACCEPTANCE_TESTS.md`.

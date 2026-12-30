@@ -40,8 +40,8 @@ its reason to exist.
 ## 2. Honest product state (validated 2026-12-30)
 
 - **What carries:** hbbs/hbbr run upstream-compatible, `cargo test --locked
-  --all-features` is green at 101/101 on `master` and at 122/122 on the
-  consolidated branch `fleet/job-myaau9bv-d69289` (37 lib + 54 hbbr unit +
+  --all-features` is green at 101/101 on `master` and at 124/124 on the
+  consolidated branch `fleet/job-myaau9bv-d69289` (38 lib + 55 hbbr unit +
   31 real-binary integration tests), clippy clean in changed hunks,
   zero-leak gates green. The relay has a live view (`sessions`),
   per-session control (`kill`), a per-ID quota, a drain mode, a bounded
@@ -57,7 +57,8 @@ its reason to exist.
 - **Where it is still short:** the release tag `1.1.17` and the upstream PR
   sync (#758/#764/#765) remain `waiting_go`; the Tier 3 hooks (per-IP quota
   key, waiting-leg cap, persistent history) are reserved but unbuilt; the
-  websocket timing knobs have no upper bound — an open operator decision.
+  websocket timing knobs have neither an upper nor a lower bound — an open
+  operator decision.
 - **Schieflage (being corrected by this blueprint):** the fork accumulated
   waves of features without a frozen spec wall; `relay_server.rs` and
   `rendezvous_server.rs` remain upstream-sized single modules (~2.2k/~1.7k
@@ -193,8 +194,8 @@ budget per slice: unit + one real-binary integration test, `cargo test
 - Further hbbs gauges — only with a definition that identifies nobody (the
   `rustdesk_hbbs_*` counters, the `peers_online` gauge and the shared
   listener transport shipped as Wave 6 slices 1–5).
-- An upper bound for the websocket timing knobs; today any positive number
-  of milliseconds is accepted (SPEC_WALL §7).
+- Upper and lower bounds for the websocket timing knobs; today any positive
+  number of milliseconds is accepted (SPEC_WALL §7).
 - Waiting-leg cap and per-IP quota key from the (B) hooks if abuse patterns
   demand them.
 - Upstream-PR follow-ups and tag `1.1.17` release whenever owner GO arrives.
