@@ -102,6 +102,13 @@ impl Liveness {
     }
 }
 
+// `Instant` has no default, so the derive cannot stand in for `new`.
+impl Default for Liveness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
