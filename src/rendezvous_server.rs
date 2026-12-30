@@ -221,6 +221,7 @@ impl RendezvousServer {
         rmem: usize,
     ) -> ResultType<()> {
         let (key, sk) = Self::get_server_sk(key)?;
+        load_from_env();
         let nat_port = port - 1;
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
@@ -991,6 +992,16 @@ impl RendezvousServer {
         }
     }
 
+    /// Sends a keepalive ping on a websocket leg; a leg that no longer owns its
+    /// sink cannot be probed.
+    #[inline]
+    async fn ping_sink(sink: &mut Option<Sink>) -> ResultType<()> {
+        if let Some(Sink::Ws(ws)) = sink.as_mut() {
+            ws.send(tungstenite::Message::Ping(Bytes::new())).await?;
+        }
+        Ok(())
+    }
+
     #[inline]
     async fn send_to_tcp_sync(
         &mut self,
@@ -1251,6 +1262,11 @@ impl RendezvousServer {
                     }
                 }
             }
+            // A token that is no command gets a definite answer; a connection
+            // that sends nothing (a readiness probe) still gets nothing.
+            Some(unknown) if !unknown.is_empty() => {
+                let _ = writeln!(res, "unknown command: {unknown}");
+            }
             _ => {}
         }
         res
@@ -1352,17 +1368,43 @@ impl RendezvousServer {
                 .read_buffer_size(WS_BUFFER_SIZE)
                 .write_buffer_size(WS_BUFFER_SIZE);
             let ws_stream = timeout(
-                30_000,
+                handshake_timeout_ms(),
                 tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
             )
             .await??;
             let (a, mut b) = ws_stream.split();
             sink = Some(Sink::Ws(a));
-            while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+            let mut liveness = Liveness::new();
+            loop {
+                // A leg whose sink moved to the punch-hole flow can no longer
+                // be pinged, so it keeps the plain read deadline.
+                let received = if matches!(sink, Some(Sink::Ws(_))) {
+                    tokio::select! {
+                        msg = b.next() => Some(msg),
+                        _ = liveness.tick() => None,
+                    }
+                } else {
+                    match timeout(30_000, b.next()).await {
+                        Ok(msg) => Some(msg),
+                        Err(_) => break,
+                    }
+                };
+                let Some(msg) = received else {
+                    if liveness.is_dead() || Self::ping_sink(&mut sink).await.is_err() {
                         break;
                     }
+                    continue;
+                };
+                match msg {
+                    Some(Ok(tungstenite::Message::Binary(bytes))) => {
+                        liveness.inbound();
+                        if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                            break;
+                        }
+                    }
+                    // Control frames only prove the leg is alive.
+                    Some(Ok(_)) => liveness.inbound(),
+                    Some(Err(_)) | None => break,
                 }
             }
         } else {
@@ -1655,6 +1697,42 @@ mod tests {
         });
         let len = msg.write_to_bytes().unwrap().len();
         assert!(len <= DEFAULT_MAX_MESSAGE_KB << 10, "{len}");
+    }
+
+    #[test]
+    fn bytes_codec_rejects_oversized_length_prefixes_and_accepts_valid_frames() {
+        use hbb_common::tokio_util::codec::{Decoder, Encoder};
+
+        let bound = DEFAULT_MAX_MESSAGE_KB << 10;
+        let issue_712_len = 0x3FC7_1C74usize; // 1_070_071_572 bytes
+        let issue_712_header = ((issue_712_len << 2) as u32 | 0x3).to_le_bytes();
+        assert_eq!(issue_712_header, [0xd3, 0x71, 0x1c, 0xff]);
+
+        for probe in [
+            issue_712_header.as_slice(),
+            b"GET / HTTP/1.1\r\n",
+            b"\xff\xfb\x1f\xff",
+        ] {
+            let mut codec = BytesCodec::new();
+            codec.set_max_packet_length(bound);
+            let mut buf = BytesMut::from(probe);
+            let err = codec.decode(&mut buf).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(buf.capacity() <= 1024, "unexpected allocation: {}", buf.capacity());
+        }
+
+        let mut msg = RendezvousMessage::new();
+        msg.set_test_nat_request(TestNatRequest {
+            serial: 42,
+            ..Default::default()
+        });
+        let encoded = msg.write_to_bytes().unwrap();
+        let mut codec = BytesCodec::new();
+        codec.set_max_packet_length(bound);
+        let mut wire = BytesMut::new();
+        codec.encode(Bytes::from(encoded.clone()), &mut wire).unwrap();
+        let decoded = codec.decode(&mut wire).unwrap().unwrap();
+        assert_eq!(&decoded[..], &encoded[..]);
     }
 
     #[test]

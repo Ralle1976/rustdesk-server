@@ -75,7 +75,9 @@ follow the existing `lazy_static` + atomics pattern; nothing persists to disk.
 `WaitingPeer` gains the announced client ID so pair-up knows both legs' IDs
 (the second leg's ID arrives in its own `RequestRelay` at pair time). The
 session record stores **both** announced IDs at pair-up so pair-down
-decrements exactly what pair-up incremented, even across pair-id reuse.
+decrements exactly what pair-up incremented. The registry removal stays
+ownership-checked (the pair-id gate below keeps a live id from being
+re-paired; the check is defense in depth).
 
 **Env parsing contract:** the new knobs are parsed once at start-up; invalid
 or out-of-range values (`MAX_SESSIONS_PER_ID`, `HISTORY_CAPACITY` outside
@@ -86,11 +88,25 @@ disables the metrics listener regardless of `METRICS_BIND`.
 ### 2.2 Pair-up flow (drain + quota + counters)
 
 **Quota-key normalization.** Each announced ID (`RequestRelay.id` of either
-leg) used as a quota key must be non-empty and at most 512 bytes. An empty
-or over-bound ID refuses the pair at the gate (counted denial, reason
-`quota`). IDs are never truncated and never routed to a sentinel bucket —
-truncation collides distinct clients, a sentinel bucket is a quota bypass.
-The ID stays an opaque bounded string: never parsed, never trusted.
+leg) used as a quota key must be at most 512 bytes. An over-bound ID
+refuses the pair at the gate (counted denial, reason `quota`). An empty
+announced ID is no identity at all, not an abusive one: the first-party
+controlled leg announces none (upstream sends `RequestRelay { licence_key,
+uuid, ..Default::default() }`), so it is no quota key — it neither counts
+nor refuses the pair. IDs are never truncated and never routed to a sentinel
+bucket — truncation collides distinct clients, a sentinel bucket is a quota
+bypass. The ID stays an opaque bounded string: never parsed, never trusted.
+
+**Park-time pair-id gate.** A live session owns its pair id until it ends.
+When a leg arrives and finds no waiting peer (the park path), the gate checks
+`SESSIONS` before parking: if a session is registered under the announced
+pair id, the leg's socket closes immediately as one counted denial (reason
+`in_use`), warned once per pair id. Before the gate a second pair could
+replace the registry entry of a running session, which then vanished from
+`sessions`, survived `kill` and never reached `history`. The first-party
+client draws a fresh UUID v4 for every relay attempt on the controlling side
+(the controlled side only echoes it), so only a reuse the server cannot tell
+from an accident is refused; the id is free again once its session ended.
 
 **Park-time drain gate.** When a leg arrives and finds no waiting peer (the
 park path), the drain gate runs *before* parking: if `DRAINING`, the leg's
@@ -103,21 +119,28 @@ parked peer, gate and accounting run under a single write lock, so a
 concurrent pair-up announcing the same ID cannot slip between check and
 increment. The parked leg is removed from `PEERS` first (as today); a
 rejected pair therefore destroys the parked leg's socket — intended, both
-legs are closed.
+legs are closed. The `PEERS` guard is held from that removal until the new
+session is registered in `SESSIONS`, so the park-time checks and the
+registration see the same `PEERS` state: no leg parks for a pair id between
+its pair-up and its registration. Lock order: no path takes `PEERS` while
+holding another registry lock; the pair and park paths hold `PEERS` and take
+the other locks in that order.
 
 1. Drain gate: if `DRAINING`, close both legs, log one `warn` line, increment
    the denial counter (reason `drain`), do not record history.
 2. Quota gate: join both announced IDs (normalized per above); for each
    distinct ID, if `MAX_SESSIONS_PER_ID > 0` and `ACTIVE_PER_ID[id] >= cap`,
    close both legs, log one `warn` line, increment the denial counter
-   (reason `quota`), do not record history.
+   (reason `quota`), do not record history. An over-bound ID refuses the pair
+   here; an empty announced ID is skipped — it is no key.
 3. Admission: existing pair-up continues unchanged, plus
-   `ACTIVE_PER_ID[id] += 1` for each distinct announced ID and
-   `SESSIONS_TOTAL += 1`.
+   `ACTIVE_PER_ID[id] += 1` for each distinct announced ID that is not empty
+   and `SESSIONS_TOTAL += 1`.
 
 **Relay end contract.** The single teardown path after `relay()` returns owns
 all pair-down accounting, inside the existing ownership-checked `SESSIONS`
-removal (a reused client-chosen pair id must not corrupt another session's
+removal (the park-time pair-id gate keeps a live id from being re-paired,
+so the check is defense in depth: a reused id must not corrupt another session's
 counts — decrement only the stored pair's own IDs, append history only when
 the ownership check passes). `relay()` must propagate its **final** transfer
 total and elapsed time to that teardown: today the loop writes `USAGE` only
@@ -149,9 +172,11 @@ change that needs upstream coordination; the (B) hook keeps the door open.
 | `quota <n>` / `q <n>` | set cap live, range `0..=65535`; `0` disables; reply mirrors the bare `quota` reply. Lowering the cap below live usage never terminates sessions — the cap gates new pair-ups only; the ranking keeps listing over-cap IDs so the operator sees the tension |
 | `drain` / `d` | reply: `DRAINING: on` / `DRAINING: off` |
 | `drain on` / `drain off` | flip the flag; reply mirrors the bare `drain` reply |
-| `history [n]` / `hy [n]` | last `n` (default 20) finished sessions, newest first, one line each: pair id, both leg addresses, both announced IDs, duration, transferred MB, end reason |
+| `history [n]` / `hy [n]` | last `n` (default 20) finished sessions, newest first, one line each: pair id, both leg addresses, both announced IDs, duration, transferred MB, end reason; an announced ID the client did not send reads as `-` |
 | `history clear` | wipe the ring; reply `cleared` |
 | help (`h`) | lists every new command, long and short forms per existing style |
+| `kill` / `k` without a pair id | reply: `usage: kill <uuid>` |
+| any other token | reply: `unknown command: <token>` on both consoles, so a typo is never read as an empty view; a connection that sends nothing, or whitespace only, gets no reply |
 
 **Argument parsing (explicit fork convention):** the three new commands
 always answer — bare query, valid setter, *and* invalid argument answer the
@@ -162,6 +187,11 @@ already answer definitely. `history` checks the literal subcommand `clear`
 first, then parses the argument as a row count; any other value (non-numeric,
 out of range) answers the bare-query output, never an error envelope.
 `drain` accepts only `on`/`off` as setters.
+
+**Live traffic numbers:** the `sessions` and `usage` traffic columns are
+written by the relay loop's accounting tick, which runs every second. The
+tick is the only loop pass a quiet session gets, so a longer period left a
+burst followed by silence at `0.00MB` until the next one.
 
 Out of scope for the console: setting `HISTORY_CAPACITY` or the metrics
 listener at runtime (start-up config only in V1).
@@ -192,7 +222,7 @@ listener at runtime (start-up config only in V1).
 | `rustdesk_relay_sessions_active` | gauge | `SESSIONS` length |
 | `rustdesk_relay_sessions_waiting` | gauge | `PEERS` length |
 | `rustdesk_relay_sessions_total` | counter | lifetime pair-ups |
-| `rustdesk_relay_sessions_denied_total` | counter | quota + drain denials, split by a `reason` label (`quota`, `drain`) |
+| `rustdesk_relay_sessions_denied_total` | counter | gate denials, split by a `reason` label (`quota`, `drain`, `in_use`) |
 | `rustdesk_relay_bytes_total` | counter | lifetime relayed bytes; fed from relay-task totals (per-tick deltas plus the final task total — `USAGE` rows are cumulative per session and must not be re-added wholesale) |
 | `rustdesk_relay_history_entries` | gauge | ring length |
 | `rustdesk_relay_drain_active` | gauge | `1` while draining |
@@ -200,7 +230,7 @@ listener at runtime (start-up config only in V1).
 
 **Label discipline:** no client IDs, no pair ids, no IP addresses — labels
 stay low-cardinality and non-identifying. `reason` is the only non-`version`
-label allowed: two fixed values, non-identifying. If a future slice needs
+label allowed: three fixed values, non-identifying. If a future slice needs
 richer dimensions, it must re-pass this rule.
 
 ### 2.4b hbbs metrics endpoint (Wave 6 slice 1)
@@ -360,3 +390,73 @@ only moves when that evidence exists.
 
 The Wave 6 hbbs metrics slice follows the same gates; its checks (HM1–HM13)
 and its verification record are appended to `docs/ACCEPTANCE_TESTS.md`.
+
+---
+
+## 6. Wave 6 amendment — the audit sink un-freezes disk persistence
+
+The §3 statement "never persisted" was the Wave 5 state, not a law for every
+future wave: the handover's Wave 6 gap list names the persistent audit trail
+"the first real customer pull". This amendment replaces the §3 line above:
+
+- **Sink seam (the reserved hook):** `AuditSink { fn record(&AuditRecord) }`
+  in `src/audit_sink.rs`; V1 ships the JSONL `FileSink`. Later sinks (SQLite,
+  syslog, structured logging) implement the same trait.
+- **Redaction policy (the §3 gate):** leg addresses are personal data and
+  default to `<redacted>`; `AUDIT_SINK_REDACT=off` is the operator's explicit
+  opt-out. Announced IDs stay in clear text — they are the operational
+  identity the loopback console and `history` already show, and a hashed ID
+  would break the cross-surface correlation an operator needs for forensics.
+  The trade-off is documented: the file carries device identifiers, so it is
+  personal data with an operator-owned retention policy (erasure = delete
+  the file; `history clear` touches only the ring; built-in TTL/rotation
+  stays a reserved hook).
+- **Truthfulness:** the park-time pair-id gate (§2.2) keeps a live pair id
+  from being re-paired, so a finished session always reaches the ring and
+  the file. The teardown stays ownership-checked as defense in depth: a
+  teardown that still finds a foreign entry under its id writes an audit
+  line with `superseded: true` and the ring skips that entry. A persistent
+  trail must not be selectively erasable, whatever race a future change
+  introduces.
+- **Knobs:** `AUDIT_SINK_FILE` (path doubles as the on/off switch; unset
+  keeps the relay memory-only = upstream behaviour), `AUDIT_SINK_REDACT`
+  (`on`/`off`, invalid → `on` + one warn; set-without-file warns). Created
+  files get owner-only permissions (0600, unix). One file per relay
+  instance; rotation = external move/delete, the next record recreates it.
+- **Field list:** `ts` (Unix seconds), `uuid`, `a`, `b`, `id_a`, `id_b`,
+  `duration_secs`, `bytes` (= `total_bits / 8`, the same conversion the
+  metrics counter and the console history line use), `reason`, `superseded`.
+
+---
+
+## 7. WebSocket liveness (Wave 6)
+
+Upstream closed every post-handshake websocket leg with a fixed 30 s read
+deadline, so an idle but alive client reconnected in a loop
+(rustdesk/rustdesk-server#704). The contract:
+
+- **Pre-handshake stays strict.** A connection that does not complete the
+  upgrade within `WS_HANDSHAKE_TIMEOUT_MS` (default 30000) is closed, and a
+  request that is not an upgrade is refused. The slowloris guard in front of
+  the handshake is unchanged.
+- **A quiet leg is probed, not dropped.** Every `WS_PING_INTERVAL_MS`
+  (default 15000) without an inbound frame, hbbs and hbbr send a ping on the
+  websocket leg. Any inbound frame, a pong included, proves liveness.
+- **A silent leg is dropped.** A leg that sends nothing at all for
+  `WS_SILENCE_TIMEOUT_MS` (default 30000) is closed, so half-open connections
+  do not pile up. A value below twice the ping interval is raised to it;
+  twice the interval saturates instead of wrapping.
+- **Raw TCP legs are unchanged.** They keep their read deadlines, and a relay
+  session still ends after 30 s without traffic on either leg.
+- **Control frames are not requests.** On hbbr, a control frame that arrives
+  before the relay request keeps the leg waiting; it used to parse as an
+  empty request and drop the leg.
+- **Knob discipline.** The three values are read once at start-up. A
+  positive integer is taken as milliseconds; zero, unparseable and
+  out-of-range text falls back to the documented default with one `warn`
+  line. No client-protocol change: a ping is a standard websocket control
+  frame.
+- **Not covered.** An hbbs leg whose sink moved to the punch-hole flow can no
+  longer be pinged and keeps the plain read deadline.
+
+The checks are W1–W9 in `docs/ACCEPTANCE_TESTS.md`.

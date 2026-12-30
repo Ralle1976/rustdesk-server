@@ -130,8 +130,8 @@ spawns a fresh `hbbr` binary and is unaffected.
 2. **Upstream PRs #758 / #764 / #765** are open and mergeable-clean; their
    branches still point at the older commits. Pushing those updates is an
    outward-facing action and needs an owner decision.
-3. **Merge candidate:** branch `fleet/job-mxgnitya-98a6bf` → `master`. Nothing
-   was merged, tagged, deployed or published by this wave.
+3. **Merge candidate:** one branch toward `master`. Nothing was merged,
+   tagged, deployed or published by this wave.
 4. **Refactor debt:** `relay_server.rs` (and `rendezvous_server.rs` from
    Wave 3) remain single upstream-sized modules; splitting them stays a
    dedicated refactor wave so upstream cherry-picks stay clean.
@@ -173,11 +173,10 @@ absolute local paths, no private IPs or hostnames, no AI artifacts; tests use
 RFC 5737/3849 documentation addresses and resolve a non-loopback source at
 runtime.
 
-PR readiness: branch `fleet/job-mxgqk2ky-fff7ba` is the merge candidate toward
-`master`, opened as PR #2
-(https://github.com/Ralle1976/rustdesk-server/pull/2). Nothing was merged,
-tagged, deployed or published; release tag `1.1.17` and the upstream PR
-updates (#758/#764/#765) stay `waiting_go`.
+PR readiness: PR #2 (https://github.com/Ralle1976/rustdesk-server/pull/2) is
+the merge candidate toward `master`. Nothing was merged, tagged, deployed or
+published; release tag `1.1.17` and the upstream PR updates (#758/#764/#765)
+stay `waiting_go`.
 
 Independent cross-family audit (subq-savant-1.4, different model family from
 the builder) reviewed the kill path. Verdicts: no lost wakeup for a live

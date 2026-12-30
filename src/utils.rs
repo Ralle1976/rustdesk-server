@@ -8,15 +8,21 @@ use std::{
 };
 
 fn print_help() {
+    print_usage();
+    process::exit(0x0001);
+}
+
+/// `-h`, `--help` and `help` ask for the text: a request, not a usage error.
+fn print_usage() {
     println!(
         "Usage:
     rustdesk-utils [command]\n
 Available Commands:
     genkeypair                                   Generate a new keypair
     validatekeypair [public key] [secret key]    Validate an existing keypair
-    doctor [rustdesk-server]                     Check for server connection problems"
+    doctor [rustdesk-server]                     Check for server connection
+                                                 problems"
     );
-    process::exit(0x0001);
 }
 
 fn error_then_help(msg: &str) {
@@ -147,6 +153,7 @@ fn main() {
 
     let command = args[1].to_lowercase();
     match command.as_str() {
+        "-h" | "--help" | "help" => print_usage(),
         "genkeypair" => gen_keypair(),
         "validatekeypair" => {
             if args.len() <= 3 {

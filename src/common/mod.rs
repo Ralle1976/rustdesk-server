@@ -10,12 +10,14 @@ mod args;
 mod keys;
 mod listen;
 mod updates;
+mod ws;
 
 pub(crate) use addr::{get_servers, test_if_valid_server};
 pub use args::{get_arg, get_arg_opt, get_arg_or, init_args, set_arg};
 pub use keys::gen_sk;
 pub use listen::{accept_or_pending, console_addr, listen_console, listen_tcp, parse_bind_address};
 pub use updates::check_software_update;
+pub use ws::{handshake_timeout_ms, load_from_env, Liveness};
 
 pub(crate) fn get_expired_time() -> Instant {
     let now = Instant::now();

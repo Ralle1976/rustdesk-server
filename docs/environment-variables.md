@@ -115,7 +115,7 @@ separate aggregate cap.
 These may also be placed in `.env` using the uppercase spellings shown above
 (e.g. `SINGLE_BANDWIDTH=256`).
 
-### Relay guardrails (quota, history, metrics)
+### Relay guardrails (quota, history, metrics, audit sink)
 
 These knobs are read once at start‑up; an invalid or out‑of‑range value falls
 back to the documented default with one `warn` line. They have no CLI flag and
@@ -123,15 +123,74 @@ cannot be changed at runtime except where noted.
 
 | Variable | Default | Description |
 |---|---|---|
-| `MAX_SESSIONS_PER_ID` | `0` | Concurrent relay‑pair cap per announced client ID (`0..=65535`). `0` disables the quota gate and keeps upstream behaviour. The cap gates new pair‑ups only — lowering it never cuts live sessions. A pair leg that announces an empty or over‑512‑byte ID is refused (counted denial). |
+| `MAX_SESSIONS_PER_ID` | `0` | Concurrent relay‑pair cap per announced client ID (`0..=65535`). `0` disables the quota gate and keeps upstream behaviour. The cap gates new pair‑ups only — lowering it never cuts live sessions. A pair leg that announces an over‑512‑byte ID is refused (counted denial). A leg that announces no ID at all — the first‑party controlled leg does exactly that — is no quota key: it neither counts nor refuses the pair. |
 | `HISTORY_CAPACITY` | `512` | Number of finished sessions kept in the in‑memory history ring (`0..=65535`). `0` disables recording. The ring is memory‑only and resets on restart. |
 | `METRICS_PORT` | `21120` | Port of the read‑only metrics listener. `0` disables the listener regardless of `METRICS_BIND`. An unparseable or out‑of‑range value falls back to `21120`. |
 | `METRICS_BIND` | `127.0.0.1` | Bind address of the metrics listener. The default keeps it loopback‑only; widening it is an explicit operator decision — put a reverse proxy with authentication in front. An unparseable value falls back to loopback. |
+| `AUDIT_SINK_FILE` | *(unset)* | Path of the JSONL audit file. Unset or empty keeps the relay memory‑only (upstream behaviour). One JSON object per finished session is appended; a created file gets owner‑only permissions (0600). Rotation works by a plain move/delete while running — the next record recreates the file. Relative paths resolve against the working directory. |
+| `AUDIT_SINK_REDACT` | `on` | Redaction policy for the audit file: `on` (default) writes `<redacted>` for both leg addresses (IPs are personal data); `off` writes the clear addresses — an explicit operator decision, the file then carries IPs indefinitely, erasure is deleting the file. Any other value falls back to `on` with one `warn`. Setting it without `AUDIT_SINK_FILE` logs a `warn` (the sink stays disabled). |
+
+### The audit sink file
+
+When `AUDIT_SINK_FILE` is set, `hbbr` appends one JSON line per **finished**
+session (denials are not recorded — they live in the metrics `denied_total`
+counter and the rate‑limited warn lines). One relay instance = one file: do
+not point two relays at the same path (append ordering is per‑instance).
+
+```json
+{"ts":1766310000,"uuid":"a1b2c3","a":"<redacted>","b":"<redacted>","id_a":"112233445","id_b":"556677889","duration_secs":12,"bytes":48311,"reason":"closed","superseded":false}
+```
+
+* `ts` — Unix seconds of the teardown moment. `uuid` — the client‑chosen pair
+  id. `a`/`b` — the two leg addresses (`a` = pairing leg, `b` = parked leg),
+  redacted by default. `id_a`/`id_b` — the two announced client IDs (kept in
+  clear text: they are the operational identity the loopback console shows
+  as well; JSON‑escaped so a crafted id cannot forge lines). `duration_secs`
+  — session duration. `bytes` — total relayed volume. `reason` — `closed`,
+  `killed` or `error`. `superseded` — `false` on every line the relay writes
+  today: the park-time pair-id gate refuses a pair announcing the id of a
+  live session, so a registry entry is never replaced. The field stays in
+  the contract as a defense-in-depth flag; a teardown that still finds a
+  foreign entry under its id records `true` instead of vanishing, because a
+  persistent trail must not be
+  selectively erasable by a pair‑id‑reuse race.
+* Erasure: `history clear` wipes only the memory ring — **it does not touch
+  the file**. Erasing persisted history means deleting the file (or applying
+  a retention policy in a post‑processing pipeline). The file carries
+  announced IDs (device identifiers) even when addresses are redacted, so
+  treat it as personal data with an operator‑owned retention policy. A built‑in
+  TTL/rotation knob is a reserved hook, not implemented in V1.
+* Denials (quota/drain/in_use) are not audit‑file records; they are observable via
+  `rustdesk_relay_sessions_denied_total` and the warn lines.
 
 The metrics listener serves `GET /metrics` in Prometheus text format 0.0.4
 (`Content-Type: text/plain; version=0.0.4`). Every other method or path gets a
 `404`, one request per connection. If the port is already in use the relay
 keeps serving without metrics and logs one `warn`.
+
+### WebSocket keepalive (hbbs and hbbr)
+
+Both binaries apply the same three knobs to their WebSocket listeners (`hbbs`
+`PORT+2`, `hbbr` `PORT+2`). They are read once at start-up; an unparseable or
+zero value falls back to the documented default with one `warn` line.
+
+| Variable | Default | Description |
+|---|---|---|
+| `WS_HANDSHAKE_TIMEOUT_MS` | `30000` | Deadline for completing the WebSocket upgrade. A connection that never upgrades is closed after this, which keeps the slowloris guard in front of the handshake. |
+| `WS_PING_INTERVAL_MS` | `15000` | How often an idle post-handshake WebSocket leg is probed with a ping. |
+| `WS_SILENCE_TIMEOUT_MS` | `30000` | A post-handshake WebSocket leg that sends nothing at all — not even a pong — for this long is closed. Any inbound frame, control frames included, resets the window. A value below twice `WS_PING_INTERVAL_MS` is raised to it. |
+
+An idle but alive leg is no longer closed after 30s
+([#704](https://github.com/rustdesk/rustdesk-server/issues/704)): it is pinged
+instead, so a client that answers the probes stays connected as long as it
+wants. A leg that stops answering is still dropped after
+`WS_SILENCE_TIMEOUT_MS`, so half-open connections do not pile up. Raw TCP legs
+keep their existing read deadlines, and a relay session still ends after 30s
+without traffic on either leg.
+
+A reverse proxy in front of the WebSocket port must not close idle connections
+before the server does (nginx: `proxy_read_timeout`); the server's pings keep
+such a proxy's own idle timer alive.
 
 ### Blocklists / blacklists (files, not env vars)
 

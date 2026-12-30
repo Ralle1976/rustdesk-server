@@ -1,6 +1,6 @@
 # Wave 6 slice 1 — hbbs Prometheus metrics (`rustdesk_hbbs_*`)
 
-First Wave 6 slice, run on `fleet/job-mxz8ok5m-d75409` on 2026-12-23.
+First Wave 6 slice, run on 2026-12-23.
 Fork-local by design: nothing was opened, commented or pushed on
 `rustdesk/rustdesk-server`, and nothing was merged to `master`.
 
@@ -81,7 +81,7 @@ the check-to-test map are in `docs/ACCEPTANCE_TESTS.md`.
 
 ## Slice 2 — one shared listener transport and the `offline` outcome
 
-Run on `fleet/job-mxzf3vwg-003eba` on 2026-12-23, fork-local like slice 1.
+Run on 2026-12-23, fork-local like slice 1.
 
 ### Shared transport
 
@@ -132,8 +132,7 @@ cost 30 s of wall clock per run.
 
 ## Slice 3 — update-check opt-out & deferred peers_online gauge
 
-Run on `fleet/job-mxzi8hdc-f5522c` on 2026-12-23, fork-local like the previous
-slices.
+Run on 2026-12-23, fork-local like the previous slices.
 
 ### Follow-up #4: `DISABLE_UPDATE_CHECK` opt-out (done)
 
@@ -165,8 +164,7 @@ renderer.
 
 ## Slice 4 — the `peers_online` gauge & the update-check smoke test
 
-Run on `fleet/job-mxzkdl0n-dedbb8` on 2026-12-23, fork-local like the previous
-slices.
+Run on 2026-12-23, fork-local like the previous slices.
 
 ### Follow-up #2: `rustdesk_hbbs_peers_online` (done)
 
@@ -251,8 +249,7 @@ Honest notes:
 
 ## Slice 5 — the test harness starts offline & wave wrap-up
 
-Run on `fleet/job-mxzmi7nx-1abe16` on 2026-12-23, fork-local like the previous
-slices.
+Run on 2026-12-23, fork-local like the previous slices.
 
 ### The harness defaults to `DISABLE_UPDATE_CHECK=1`
 
@@ -282,3 +279,134 @@ on `rustdesk/rustdesk-server`, and no slice merged itself to `master`.
 |---|---|
 | `cargo test --locked --all-features` | **101 passed, 0 failed** (unchanged count: the slice adds no test, it removes one external request per spawned server) |
 | Zero-leak scan of the slice diff | clean: no secrets, no absolute local paths, no private IPs or hostnames |
+
+## The audit sink (2026-12-21)
+
+The persistent audit trail was recorded before the hbbs metrics slices
+above, under the name "Wave 6 stage 1". Its handover note follows as
+written, as a section of this document: "stage 1" below means the audit
+sink, not slice 1.
+
+Continuation doc for the audit-trail slice picked from the Wave 6 discovery
+gaps (`docs/wave-5-rustdesk-server.md`, gaps section). Wave 5 shipped the
+quota, drain, history and metrics guardrails as frozen spec; Wave 6 stage 1
+implements the first of the six discovery gaps: the **persistent audit
+trail** — the gap the benchmark pins call "the first real customer pull".
+
+### What landed (stage 1)
+
+- **Audit sink seam** (`src/audit_sink.rs`): the `AuditSink` trait stays the
+  reserved seam for later sinks (SPEC_WALL (B) hooks); the JSONL `FileSink`
+  is the V1 implementation. `AUDIT_SINK_FILE` unset keeps the relay
+  memory-only — the default is upstream behaviour, so the slice is backward
+  compatible and zero-leak by construction.
+- **Redaction policy** (SPEC_WALL §3's un-freeze condition): leg addresses
+  default to `<redacted>`; `AUDIT_SINK_REDACT=off` is the operator's
+  documented opt-out. Announced IDs stay clear — they are the operational
+  identity and correlate the audit file with the console and metrics
+  surfaces, which also show them clear.
+- **Superseded truth**: a pair whose `SESSIONS` entry was replaced by a
+  concurrent pair-id reuse still gets its audit line (`superseded: true`),
+  so an attacker cannot erase their own trail by racing a same-pair-id pair.
+  The stage-4 residual (replaced pairs skipped by `record_history`) stays
+  as-is for the memory ring; the audit file keeps the truth regardless.
+  (Lists the stage-5 record's open follow-up as closed.)
+- **JSONL contract** (DESIGN.md "Audit file contract"): one compact JSON
+  object per finished session, serde_json escaping (a crafted pair id
+  cannot forge extra lines), one open-per-write (append+create) so a
+  logrotate move/delete cannot wedge the sink, 0600 on created files, one
+  `warn` per failing sink (latch re-armed by the next successful write).
+  The relay never stops relaying over the audit file.
+- **Env knobs** (`docs/environment-variables.md`): `AUDIT_SINK_FILE`,
+  `AUDIT_SINK_REDACT` (`on` default / `off` / invalid → warn + default,
+  per the frozen env contract). A set `AUDIT_SINK_REDACT` without a file is
+  a misconfiguration hint, not a silent no-op.
+- **Tests**: 5 unit tests in `src/audit_sink.rs` (hostile ids, `off`
+  opt-out, 8-thread concurrent append, warn-latch flip/recover, `from_env`
+  default) and 3 integration tests in `tests/relay_audit_sink.rs` (default
+  redaction with ring independence, `off` opt-out with a clear-address
+  assertion that never prints the host IP, superseded truth on pair-id
+  reuse) against the real hbbr binary.
+- **Docs**: DESIGN.md audit-file contract, SPEC_WALL §6 amendment (the
+  "never persisted" rule from §3 is now conditional: it holds until the
+  redaction policy exists — it exists), CHANGELOG entry, acceptance checks
+  A1–A10 with a verification record.
+
+### Key decisions (incl. critic triage)
+
+A cross-family critic (a second opinion from another model family)
+challenged the draft plan; triage outcome, documented here for the record:
+
+- **Adopted**: superseded-truth audit lines for pair-id-reuse victims (the
+  stage-4 residual's audit-side closure), 0600 on created audit files, a
+  boot `info` line naming sink + redaction state (operator visibility), and
+  the extra unit tests (hostile ids, latch, concurrency).
+- **Rejected, with reasons**: a log-only sink (does not satisfy the gap:
+  forensics/SLA proof must survive the process); HMAC-anonymized IDs
+  (breaks the cross-surface correlation with console/metrics); a
+  case-insensitive env parser (breaks the frozen env contract's strictness);
+  built-in rotation (operators already have logrotate; the one-open-per-write
+  pattern is rotation-safe by construction). A sink-internal mutex was
+  dropped as unnecessary: each write opens its own handle, so writes are
+  independent; the latch is atomic.
+- **Consciously accepted**: sync per-write I/O (audit records are per
+  session end, not per packet — no hot path); addresses redacted by
+  default, not removed (an opt-out must stay possible for forensics);
+  `bytes = total_bits / 8` (verified against the console's `/8` conversion);
+  the sink module lives inside the hbbr binary crate next to
+  `relay_server`, because the module split is gated behind the upstream
+  PR sync (#758/#764/#765).
+
+### Gates (stage 1)
+
+- `cargo test --locked --all-features`: **79 passed, 0 failed** (18 lib,
+  41 hbbr unit, 20 integration across 15 files).
+- `cargo clippy --locked --all-features --all-targets`: clean in every
+  changed hunk; the two pre-existing upstream findings remain
+  (`relay_server.rs:1129`, `relay_server.rs:2265`).
+- Zero-leak scan of the slice diff: PASS (RFC 5737 test literals only,
+  no secrets, no absolute local paths, no AI artifacts).
+
+### Remaining Wave 6 gaps (updated order)
+
+1. **Remote operator story** — now the top gap: the guardrails are
+   loopback-only; the cheapest customer-facing fix is the documented
+   remote-operation recipe (SSH tunnel / authenticated read-only reverse
+   proxy for `/metrics`).
+2. **hbbs observability half** — the reserved `rustdesk_hbbs_*` namespace
+   (registrations, punch requests, online status) is unbuilt.
+3. **Abuse surface beyond the pair gate** — waiting-leg cap, per-IP quota
+   key hooks, and the pair-id collision policy owed by the stage-4 residual
+   (the pair-id collision policy is closed by the park-time pair-id gate: a
+   second pair announcing the id of a live session is refused instead of
+   replacing its registry entry, so the ring and the metrics no longer
+   undercount a replaced pair).
+4. **Multi-instance operations** — instance label, health/readiness route,
+   fleet-wide drain story.
+5. **Structural debt** — the `relay_server.rs` module split stays gated
+   behind the upstream PR sync (#758/#764/#765), together with tag
+   `1.1.17`.
+
+Nothing is merged, tagged or deployed by this stage; the release tag and
+the upstream PR sync remain `waiting_go`.
+
+### Consolidation onto `master` (2026-12-30)
+
+The fork branches Wave 6 produced were consolidated in one chain,
+fast-forwardable over `master` `f85a083`: the #757 regression test, the #712
+frame-survival coverage, the websocket keepalive (#704) and the audit sink
+above, in that order. This document was the only add/add conflict of the
+chain; both handovers survive as sections. The status lines the two sides
+had written at different times were reconciled to the newer statement, which
+removed nothing that was not replaced (the verification record "branch
+consolidation" counts the removed lines).
+
+- Found and fixed while consolidating: the keepalive's silence clamp
+  overflowed on a huge `WS_PING_INTERVAL_MS`. It saturates now (SPEC_WALL
+  §7, check W9).
+- The gap list above, read on the consolidated state: gap 2 is closed — the
+  hbbs metrics slices 1–5 are on `master` — and the audit side of gap 3 is
+  closed; gaps 1, 4 and 5 and the ring/metric side of gap 3 are open.
+- Gates and the open operator decision (upper and lower bounds for the
+  websocket timing knobs): the verification record "branch consolidation" in
+  `docs/ACCEPTANCE_TESTS.md`.

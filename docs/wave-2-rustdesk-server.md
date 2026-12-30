@@ -78,5 +78,5 @@ release tag requires an explicit owner decision.
    that asymmetry; keep the `.env` precedence documented in
    `docs/environment-variables.md` intact when refactoring.
 5. **Flake watch.** The one-off `register_pk_response` failure described above.
-6. **Branch hygiene.** Delete merged `fleet/*` branches on the remote after
+6. **Branch hygiene.** Delete merged task branches on the remote after
    merging so the repository shows no open-branch drift.

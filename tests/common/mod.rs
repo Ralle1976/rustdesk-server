@@ -264,6 +264,16 @@ pub async fn read_available(stream: &mut TcpStream, timeout_ms: u64) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// True once the peer closed the stream (EOF or reset) within the deadline;
+/// false while the peer keeps it open or still sends.
+pub async fn closed_by_peer(stream: &mut TcpStream, timeout_ms: u64) -> bool {
+    let mut chunk = [0u8; 1024];
+    matches!(
+        timeout(timeout_ms, stream.read(&mut chunk)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
 pub fn request_relay_msg(uuid: &str, id: &str) -> Vec<u8> {
     let mut msg = RendezvousMessage::new();
     msg.set_request_relay(RequestRelay {
@@ -296,16 +306,29 @@ pub async fn park_leg(
     uuid: &str,
     id: &str,
 ) -> tokio_tungstenite::WebSocketStream<TcpStream> {
-    let mut ws = ws_client(relay.ws_addr).await;
-    ws.send(tungstenite::Message::Binary(request_relay_msg(uuid, id).into()))
-        .await
-        .unwrap();
+    let ws = ws_leg(relay, uuid, id).await;
     wait_for_console(
         relay.addr.port(),
         "sessions",
         &format!("{uuid}: waiting from"),
     )
     .await;
+    ws
+}
+
+/// Sends the pairing relay request on the websocket port and returns without
+/// waiting for the console: for a leg the relay is expected to refuse.
+pub async fn ws_leg(
+    relay: &Relay,
+    uuid: &str,
+    id: &str,
+) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+    let mut ws = ws_client(relay.ws_addr).await;
+    ws.send(tungstenite::Message::Binary(
+        request_relay_msg(uuid, id).into(),
+    ))
+    .await
+    .unwrap();
     ws
 }
 
