@@ -40,25 +40,26 @@ its reason to exist.
 ## 2. Honest product state (validated 2026-12-30)
 
 - **What carries:** hbbs/hbbr run upstream-compatible, `cargo test --locked
-  --all-features` is green at 101/101 on `master` and at 135/135 on the
-  unmerged branch over it (38 lib + 56 hbbr unit + 41 real-binary
-  integration tests), clippy clean in changed hunks,
-  zero-leak gates green. The relay has a live view (`sessions`),
-  per-session control (`kill`), a per-ID quota, a drain mode, a bounded
-  session history, a persistent audit sink and a loopback `GET /metrics`
-  endpoint — the four Wave 5 guardrails are implemented and verified, and
-  the stage-4 cross-audit hardened quota slot release on pair-id reuse plus
-  pair-id escaping on the console and log lines (see
-  `docs/ACCEPTANCE_TESTS.md`). hbbs has the matching `rustdesk_hbbs_*`
-  endpoint — registrations, punch-hole and relay requests by outcome,
-  online-status lookups and the `peers_online` gauge — served by the same
-  listener transport as the relay's. An idle websocket leg is probed instead
-  of dropped on both servers (SPEC_WALL §7).
+  --all-features` is green on `master` and on the consolidated wave branch
+  (43 hbbs lib unit + 64 hbbr unit + 45 real-binary integration tests),
+  clippy clean in changed hunks, zero-leak gates green.
+  The relay has a live view (`sessions`), per-session control (`kill`), a
+  per-ID quota, a drain mode, a bounded session history, a persistent audit
+  sink and a loopback `GET /metrics` endpoint — the four Wave 5 guardrails
+  are implemented and verified, and the stage-4 cross-audit hardened quota
+  slot release on pair-id reuse plus pair-id escaping on the console and log
+  lines (see `docs/ACCEPTANCE_TESTS.md`). hbbs has the matching
+  `rustdesk_hbbs_*` endpoint — registrations, punch-hole and relay requests
+  by outcome, online-status lookups and the `peers_online` gauge — served by
+  the same listener transport as the relay's. An idle websocket leg is probed
+  instead of dropped on both servers (SPEC_WALL §7). Wave 7 adds the
+  waiting-leg cap, the bounds for the websocket timings and the health and
+  readiness routes on both servers (SPEC_WALL §8).
 - **Where it is still short:** the release tag `1.1.17` and the upstream PR
   sync (#758/#764/#765) remain `waiting_go`; the Tier 3 hooks (per-IP quota
-  key, waiting-leg cap, persistent history) are reserved but unbuilt; the
-  websocket timing knobs have neither an upper nor a lower bound — an open
-  operator decision.
+  key, a global session cap) are reserved but unbuilt; the remote operator
+  story (how an operator reaches the loopback surfaces from outside) is
+  still a documented recipe, not a feature.
 - **Schieflage (being corrected by this blueprint):** the fork accumulated
   waves of features without a frozen spec wall; `relay_server.rs` and
   `rendezvous_server.rs` remain upstream-sized single modules (~2.2k/~1.7k
@@ -100,15 +101,21 @@ its reason to exist.
 - **Wave 6 websocket keepalive:** an idle websocket leg is pinged instead of
   closed by a fixed read deadline (upstream #704), on hbbs and hbbr —
   `WS_PING_INTERVAL_MS`, `WS_SILENCE_TIMEOUT_MS`, `WS_HANDSHAKE_TIMEOUT_MS`;
-  SPEC_WALL §7, acceptance checks W1–W9. Consolidated with the #757
-  regression test and the #712 frame-survival coverage onto `master`
-  `f85a083` as one unmerged branch; the merge into `master` is pending.
+  SPEC_WALL §7, acceptance checks W1–W9. Built on the keepalive slice,
+  consolidated with the #757 regression test and the #712 frame-survival
+  coverage onto `master` `f85a083`; the merge into `master` is pending.
 - **Wave 6 audit sink:** persistent audit trail — `AuditSink`
   trait seam + JSONL `FileSink` (`AUDIT_SINK_FILE`, `AUDIT_SINK_REDACT`),
   redacted leg addresses by default, superseded-truth lines for pair-id
   reuse, JSONL contract in `DESIGN.md`, SPEC_WALL §6 amendment, acceptance
-  checks A1–A10. Consolidated onto `master` `f85a083` in the same
-  unmerged branch; the merge into `master` is pending.
+  checks A1–A10. Built on the audit-sink slice, consolidated onto `master`
+  `f85a083`; the merge into `master` is pending.
+- **Wave 7:** bounded abuse surface and a health surface — the
+  waiting-leg cap (`MAX_WAITING_LEGS`, console `waitcap`), the bounds for
+  the websocket timing knobs, and the health and readiness routes on a
+  listener of their own (`HEALTH_PORT`/`HBBS_HEALTH_PORT`). SPEC_WALL §8,
+  acceptance checks L1–L6, T1–T5, H1–H8, handover in
+  `docs/wave-7-rustdesk-server.md`. The merge into `master` is pending.
 
 ---
 
@@ -116,10 +123,11 @@ its reason to exist.
 
 Stage-1 blueprint wave (zero product code), sharpened by the Stage-2
 cross-family gap veto (different model family, hostile enterprise lens), then
-implemented as the Stage-3 build wave. Four features, each specified in
-`docs/SPEC_WALL.md` with observable checks in `docs/ACCEPTANCE_TESTS.md`; the
-verification record for the build wave lives at the end of the acceptance
-document. Clear A/B separation per the enterprise-blueprint mandate:
+implemented as the Stage-3 build wave on a fork branch. Four
+features, each specified in `docs/SPEC_WALL.md` with observable checks in
+`docs/ACCEPTANCE_TESTS.md`; the verification record for the build wave lives
+at the end of the acceptance document. Clear A/B separation per the
+enterprise-blueprint mandate:
 
 ### (A) V1 core scope — concrete and fully testable
 
@@ -142,7 +150,10 @@ document. Clear A/B separation per the enterprise-blueprint mandate:
 ### (B) Prepared modular extension hooks (reserved, not built now)
 
 - `MAX_SESSIONS_PER_IP` (quota key: source address) and a waiting-leg cap —
-  reserved env names, not accepted until implemented.
+  reserved env names, not accepted until implemented. The waiting-leg cap
+  shipped in Wave 7 as `MAX_WAITING_LEGS`; the per-IP quota key stays
+  reserved, because the relay trusts the forwarded headers (upstream #634)
+  and an address key would be spoofable.
 - JSONL/file sink for finished sessions with a documented redaction policy —
   built in Wave 6 as the audit sink (`AUDIT_SINK_FILE`, `AUDIT_SINK_REDACT`).
 - `rustdesk_hbbs_*` metric namespace — reserved here, built in Wave 6
@@ -159,7 +170,10 @@ document. Clear A/B separation per the enterprise-blueprint mandate:
   those further sinks are unbuilt.
 - Instance label (`instance`/`relay_id`) reserved so scrapes from several
   relay processes stay distinguishable at the aggregator.
-- Health/readiness route on the metrics listener for k8s-style deployments.
+- Health/readiness route on the metrics listener for k8s-style deployments —
+  built in Wave 7, but as a listener of its own: a route on the metrics
+  listener would die with `METRICS_PORT=0`, and the only way to reach it from
+  outside the host is to publish the unauthenticated exposition with it.
 - History TTL/redaction policy for in-memory retention beyond the ring cap.
 - Denial-log rate limiting beyond the per-pair-id rule (global sampling).
 - Quota-key strategy hook (announced ID vs source address vs both).
@@ -190,8 +204,12 @@ budget per slice: unit + one real-binary integration test, `cargo test
 - Further hbbs gauges — only with a definition that identifies nobody (the
   `rustdesk_hbbs_*` counters, the `peers_online` gauge and the shared
   listener transport shipped as Wave 6 slices 1–5).
-- Upper and lower bounds for the websocket timing knobs; today any positive
-  number of milliseconds is accepted (SPEC_WALL §7).
-- Waiting-leg cap and per-IP quota key from the (B) hooks if abuse patterns
-  demand them.
+- The remote operator story: the metrics and health surfaces are loopback-only;
+  the cheapest customer-facing fix is the documented remote-operation recipe
+  (SSH tunnel / authenticated read-only reverse proxy).
+- A global cap on the concurrent sessions: the waiting-leg cap of Wave 7
+  bounds the registry of waiting legs, not the sessions of a client that
+  announces no ID.
+- The instance label, so several relay processes stay distinguishable in one
+  aggregator.
 - Upstream-PR follow-ups and tag `1.1.17` release whenever owner GO arrives.

@@ -1,6 +1,6 @@
 # Wave 6 slice 1 — hbbs Prometheus metrics (`rustdesk_hbbs_*`)
 
-First Wave 6 slice, run on 2026-12-23.
+First Wave 6 slice, run on a fork branch on 2026-12-23.
 Fork-local by design: nothing was opened, commented or pushed on
 `rustdesk/rustdesk-server`, and nothing was merged to `master`.
 
@@ -81,7 +81,7 @@ the check-to-test map are in `docs/ACCEPTANCE_TESTS.md`.
 
 ## Slice 2 — one shared listener transport and the `offline` outcome
 
-Run on 2026-12-23, fork-local like slice 1.
+Run on a fork branch on 2026-12-23, fork-local like slice 1.
 
 ### Shared transport
 
@@ -132,7 +132,8 @@ cost 30 s of wall clock per run.
 
 ## Slice 3 — update-check opt-out & deferred peers_online gauge
 
-Run on 2026-12-23, fork-local like the previous slices.
+Run on a fork branch on 2026-12-23, fork-local like the previous
+slices.
 
 ### Follow-up #4: `DISABLE_UPDATE_CHECK` opt-out (done)
 
@@ -164,7 +165,8 @@ renderer.
 
 ## Slice 4 — the `peers_online` gauge & the update-check smoke test
 
-Run on 2026-12-23, fork-local like the previous slices.
+Run on a fork branch on 2026-12-23, fork-local like the previous
+slices.
 
 ### Follow-up #2: `rustdesk_hbbs_peers_online` (done)
 
@@ -249,7 +251,8 @@ Honest notes:
 
 ## Slice 5 — the test harness starts offline & wave wrap-up
 
-Run on 2026-12-23, fork-local like the previous slices.
+Run on a fork branch on 2026-12-23, fork-local like the previous
+slices.
 
 ### The harness defaults to `DISABLE_UPDATE_CHECK=1`
 
@@ -395,11 +398,11 @@ the upstream PR sync remain `waiting_go`.
 The fork branches Wave 6 produced were consolidated in one chain,
 fast-forwardable over `master` `f85a083`: the #757 regression test, the #712
 frame-survival coverage, the websocket keepalive (#704) and the audit sink
-above, in that order. This document was the only add/add conflict of the
-chain; both handovers survive as sections. The status lines the two sides
-had written at different times were reconciled to the newer statement, which
-removed nothing that was not replaced (the verification record "branch
-consolidation" counts the removed lines).
+above. This document was the only add/add conflict of the chain; both
+handovers survive as sections. The
+status lines the two sides had written at different times were reconciled to
+the newer statement, which removed nothing that was not replaced (the
+verification record "branch consolidation" counts the removed lines).
 
 - Found and fixed while consolidating: the keepalive's silence clamp
   overflowed on a huge `WS_PING_INTERVAL_MS`. It saturates now (SPEC_WALL

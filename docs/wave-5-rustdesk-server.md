@@ -164,9 +164,9 @@ concurrency and abuse decisions.
 
 ## Stage 4 — final acceptance, defensive self-pentest & cross-audit
 
-Stage-4 QA (2026-12-10), building on the stage-3 branch (`7706cf9`, merged to
-`master`). Nothing was tagged, deployed or published; the release gate stays
-closed.
+Stage-4 QA on the stage-4 branch (2026-12-10), building on the
+stage-3 branch (`7706cf9`, merged to `master`). Nothing was tagged, deployed
+or published; the release gate stays closed.
 
 ### Baseline
 
@@ -253,8 +253,8 @@ escaping consistent with raw `kill` matching 0.9993; release gate closed
 
 ## Stage 5 — PR readiness, consolidation check & wave handover
 
-Stage-5 QA (2026-12-10). Nothing was tagged, deployed or published; the
-release gate stays closed.
+Stage-5 QA on the stage-5 branch (2026-12-10). Nothing was tagged,
+deployed or published; the release gate stays closed.
 
 ### Consolidation state (honest finding)
 

@@ -5,11 +5,44 @@ documented here, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- hbbr: a cap on the legs that wait for their counterpart. A leg that
+  arrives without a partner is parked until its counterpart shows up or its
+  30 s waiter deadline passes, and nothing bounded that registry: a client
+  that opened legs and never completed a relay request filled it. The new
+  `MAX_WAITING_LEGS` knob (default `0` = unlimited, the upstream behaviour)
+  closes a leg that arrives while the cap is reached, counts the refusal in
+  `rustdesk_relay_sessions_denied_total{reason="wait_cap"}` and writes one
+  `warn` line per denying state — not one per pair id, so a flood that
+  rotates its ids stays one log line. The console command `waitcap` shows the
+  cap and the legs waiting under it and sets the cap live. The cap is
+  global, not per announced client ID: the announced ID is attacker-chosen
+  text, so a per-ID cap would be bypassed by rotating IDs.
+- hbbs/hbbr: an application-level health surface. `GET /healthz` answers
+  `200` + `ok` while the server serves, `GET /readyz` answers `200` +
+  `ready`, or `503` + `not ready` while hbbr drains. It is a listener of its
+  own (`HEALTH_PORT`/`HBBS_HEALTH_PORT`, `HEALTH_BIND`/`HBBS_HEALTH_BIND`),
+  loopback by default, with the same hardening as the metrics endpoint. It is
+  not a route on the metrics listener: `METRICS_PORT=0` would take the health
+  routes with it, and reaching a metrics route from outside the host means
+  publishing the unauthenticated exposition with it. The container health
+  check now probes the health route as well, so it sees the application and
+  not only the process.
+
 ### Security
 
 - Update rustls to 0.23.48 and replace the pinned reqwest fork with
   reqwest 0.12.28, closing the RUSTSEC-2026 advisories in the TLS stack
   (upstream PR #761).
+- hbbs/hbbr: the websocket timing knobs accept a value only inside their
+  documented range (`WS_PING_INTERVAL_MS` 100–60000 ms,
+  `WS_SILENCE_TIMEOUT_MS` and `WS_HANDSHAKE_TIMEOUT_MS` 100–300000 ms). Any
+  positive number was accepted before, so `WS_PING_INTERVAL_MS=1` probed
+  every millisecond, and a huge interval raised the silence deadline with
+  it — which silently switched the half-open cleanup off. A value outside the
+  range falls back to the documented default with one `warn` line, and the
+  start-up log names the three values in force.
 
 ### Fixed
 

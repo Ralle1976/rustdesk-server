@@ -147,13 +147,58 @@ Deterministic checks for the websocket keepalive on both servers (SPEC_WALL
 | W6 | A `Ping` frame arrives on a relay leg before its `RequestRelay` | the leg keeps waiting for the request instead of ending |
 | W7 | `WS_SILENCE_TIMEOUT_MS` below twice `WS_PING_INTERVAL_MS` | raised to twice the interval; a longer value is kept |
 | W8 | A zero, empty, non-numeric or out-of-range timing value | not a value: the documented default is used |
-| W9 | A huge `WS_PING_INTERVAL_MS` | the raised silence deadline saturates at `u64::MAX` — no wrap, no panic |
+| W9 | A huge `WS_PING_INTERVAL_MS` in the environment | out of range: the documented default is used (T1). The clamp itself still saturates at `u64::MAX` — no wrap, no panic (unit) |
+
+## L — the waiting-leg cap (Wave 7)
+
+Deterministic checks for the cap that bounds the registry of waiting legs
+(SPEC_WALL §8.1). The integration test injects the cap through the
+environment (`MAX_WAITING_LEGS=1`) and drives the console.
+
+| # | Check | Observable result |
+|---|---|---|
+| L1 | A leg arrives while the cap is not reached | it parks: `sessions` lists it as `waiting from`, `waitcap` reports the cap and the waiting count |
+| L2 | A leg arrives while the cap is reached | its socket closes at once; it never appears in `sessions` |
+| L3 | The refusal | `rustdesk_relay_sessions_denied_total{reason="wait_cap"}` counts it; one warn line per denying state, not one per pair id |
+| L4 | `waitcap <n>` | the cap changes live and the reply mirrors the bare query; `0` means unlimited |
+| L5 | An invalid argument (`waitcap abc`, `waitcap 70000`, `waitcap -1`) | the current state is answered, unchanged (the fork's definite-answer convention) |
+| L6 | No cap configured (`MAX_WAITING_LEGS` unset) | unlimited: several legs wait at the same time — the upstream behaviour |
+
+## T — the websocket timing bounds (Wave 7)
+
+The three timing knobs of SPEC_WALL §7 accept a value only inside their
+documented range (§8.2).
+
+| # | Check | Observable result |
+|---|---|---|
+| T1 | `WS_PING_INTERVAL_MS` outside `100..=60000` | not a value: the documented default is used, with one warn line |
+| T2 | `WS_SILENCE_TIMEOUT_MS` or `WS_HANDSHAKE_TIMEOUT_MS` outside `100..=300000` | not a value: the documented default is used, with one warn line |
+| T3 | The ping ceiling doubled | stays inside the silence ceiling — the silence deadline can never leave its own range (unit) |
+| T4 | The start-up log | names the three timing values in force, so a value that fell back to the default is visible there |
+| T5 | The bounds against the keepalive checks | the timings the keepalive integration test injects (`100`/`400`/`400` ms) stay inside the ranges (unit) |
+
+## H — the health surface (Wave 7)
+
+Deterministic checks for the health and readiness routes of SPEC_WALL §8.3.
+The integration test drives the routes against the real `hbbr` and `hbbs`
+binaries.
+
+| # | Check | Observable result |
+|---|---|---|
+| H1 | `GET /healthz` on hbbr and hbbs | `200` with the body `ok` |
+| H2 | `GET /readyz` | `200` with the body `ready` |
+| H3 | `hbbr` drains | `GET /readyz` answers `503` with `not ready`; `GET /healthz` still answers `200` |
+| H4 | `hbbr` stops draining | `GET /readyz` answers `200` again |
+| H5 | Any other method or path on the health port (`GET /metrics`, `POST /healthz`, `GET /`) | `404` with an empty body, then close |
+| H6 | The port knob `0` | the health surface is switched off; the metrics surface is unaffected (unit) |
+| H7 | The metrics port knob `0` | the health surface stays reachable — the two listeners are independent |
+| H8 | The answer bodies | `ok`, `ready`, `not ready` — no counter, no address, no identifier (unit) |
 
 ## C — console & conventions (cross-feature)
 
 | # | Check | Observable result |
 |---|---|---|
-| C1 | `h` help output | lists `quota(q)`, `drain(d)`, `history(hy)` per the existing style |
+| C1 | `h` help output | lists `quota(q)`, `drain(d)`, `history(hy)`, `waitcap(wc)` per the existing style |
 | C2 | All new replies | single response, plain ASCII, no trailing whitespace noise; `history` line shape is a superset of the `sessions` line shape |
 | C3 | Non-loopback peer sends `drain on` / `quota 5` / `history` | no console answer (same denial the `sessions` console test proves) |
 | C4 | Console stays responsive under load | commands answer while relay traffic ticks run (snapshot discipline of the existing `sessions` command preserved) |
@@ -177,8 +222,8 @@ Deterministic checks for the websocket keepalive on both servers (SPEC_WALL
 
 ## Verification record — Wave 5 build wave
 
-Run on the stage-3 branch on 2026-12-10, from the repository root. Nothing
-was merged, tagged or deployed by this stage.
+Run on the stage-3 branch on 2026-12-10, from the
+repository root. Nothing was merged, tagged or deployed by this stage.
 
 | Command | Observed result |
 |---|---|
@@ -299,7 +344,7 @@ desktop/mobile visual check is not applicable — this repository has no UI,
 
 ## Verification record — Wave 6 audit sink
 
-Date: 2026-12-21 · base: master `7c490b7`.
+Date: 2026-12-21 · branch: the audit-sink slice · base: master `7c490b7`.
 Recorded before the hbbs metrics slices below, which is why the slice
 numbering of that work does not continue here.
 
@@ -340,7 +385,7 @@ unreachable.
 
 ## Verification record — Wave 6 slice 1 (hbbs metrics)
 
-Run on 2026-12-23, on top of the stage-5
+Run on the slice branch on 2026-12-23, on top of the stage-5
 handover commit (`7c490b7`). Nothing was merged, tagged, deployed or
 published, and the upstream repository was not touched.
 
@@ -397,8 +442,9 @@ Honest notes:
 
 ## Verification record — branch consolidation
 
-Date: 2026-12-30 · base: master `f85a083`. Nothing was merged, tagged,
-deployed or published; the chain waits for the owner's merge into `master`.
+Date: 2026-12-30 · branch: the consolidation chain · base: master
+`f85a083`. Nothing was merged, tagged, deployed or published; the chain waits
+for the owner's merge into `master`.
 
 Four fork branches were consolidated in one chain of merge commits, in this
 order: the #757 regression test, the #712 frame-survival coverage, the
@@ -462,11 +508,13 @@ Honest notes:
 - The suite ran on Linux only. The host had no OpenSSL headers, so the build
   used a user-space prefix (`OPENSSL_DIR`); nothing in the tree depends on
   it, and no listener binary was started on the Windows build host.
-- The two upstream ports (pr764 and pr765) were not merged; the upstream sync
-  stays `waiting_go`. Each conflicts with the consolidated state: pr764 (a
-  failed registration stays retryable) in `src/peer.rs` and
-  `tests/register_pk_response.rs`, pr765 (the frame-survival inputs through
-  the relay path) in `tests/relay_frame_survival.rs` and
+- The job note of the #757 branch was left out of the merge on purpose:
+  a job handover, not project documentation.
+- The two upstream ports (PR #764 and PR #765) were
+  not merged; the upstream sync stays `waiting_go`. Each conflicts with the
+  consolidated state: pr764 (a failed registration stays retryable) in
+  `src/peer.rs` and `tests/register_pk_response.rs`, pr765 (the frame-survival
+  inputs through the relay path) in `tests/relay_frame_survival.rs` and
   `tests/relay_session_bound.rs`. What pr764 fixes is on this branch in the
   fork's own implementation — a registration is published only after it was
   persisted, and `register_pk_requests_are_answered_explicitly` covers the
@@ -484,9 +532,9 @@ Honest notes:
 
 ## Verification record — operator-surface fixes and the first-party relay session
 
-Date: 2026-12-30 · base: the consolidated state over master `f85a083`. Nothing
-was merged, tagged, deployed or published; the chain waits for the owner's
-merge into `master`.
+Date: 2026-12-30 · branch: the operator-surface slice · base: the
+consolidation chain (`e7f6fd4`). Nothing was merged, tagged, deployed
+or published; the chain waits for the owner's merge into `master`.
 
 Six operator-visible fixes on the fork's own surfaces — the loopback console,
 the relay log, the metrics exposition and the `rustdesk-utils` CLI. The first
@@ -627,38 +675,73 @@ pick a fresh id anyway.
   gated on the upstream PR sync (#758/#764/#765) by the roadmap, so this
   stage did not touch it.
 
-## Verification record — single commit and reference hygiene
+## Verification record — Wave 7
 
-Date: 2026-12-30 · base: master `f85a083`. Nothing was merged, tagged,
-deployed or published; the chain waits for the owner's merge into `master`.
+Date: 2026-12-31 · branch: the Wave 7 branch · base: the operator-surface
+slice (`6867dd9`). Nothing was merged, tagged, deployed or published by this
+wave; the chain waits for the owner's merge into `master`.
 
-The branch was reduced to one commit over `master`, signed off under DCO.
-The merge chain and the fix commits the two records above describe are the
-content of that commit, not its history. In the same pass:
-
-- Working-branch names were removed from the wave documents, the roadmap and
-  this file; the PR links stay.
-- `tests/relay_audit_sink.rs`: the clear-text check of the pairing leg keeps
-  only the condition that could fail. The dropped disjunct could not be true
-  without the kept one, so the test asserts what it did before.
-- Two stale statements were corrected: SPEC_WALL §2.4 counted two `reason`
-  label values where its table lists three, and a `relay_server.rs` test
-  comment placed the first blocklist check at 3 s where the tick runs every
-  second.
-- The roadmap's test count followed the last record above: 135, not 124.
+Three slices: the waiting-leg cap, the bounds for the websocket timing knobs
+and the health surface. The contract is `docs/SPEC_WALL.md` §8, the checks
+are L1–L6, T1–T5 and H1–H8, and the handover with the plan reflection is
+`docs/wave-7-rustdesk-server.md`.
 
 | Command | Observed result |
 |---|---|
-| `cargo test --locked --all-features --no-fail-fast` (Linux, cargo 1.101.0) | **135 passed, 0 failed, 0 ignored**: 38 hbbs lib unit, 56 hbbr unit, 41 real-binary integration — the count of the record above, no test added or removed |
-| `cargo clippy --locked --all-targets` | 116 findings before and after the two source edits, the identical multiset by message and file: none new |
-| Zero-leak scan of every added line and of the commit message | clean: no working-branch names or task identifiers, no secrets, no absolute local paths, no private IPs or hostnames, no AI attribution |
+| `cargo test --locked --all-features --no-fail-fast` (Linux, cargo 1.100.1) | **152 passed, 0 failed, 0 ignored**: 43 hbbs lib unit, 64 hbbr unit, 45 real-binary integration — up from 135 on the base branch (135 = 38 + 56 + 41); no test removed |
+| `cargo clippy --locked --all-features --all-targets` (Linux, cargo 1.100.1) | 27 findings, **none in a changed hunk**: the findings in `relay_server.rs` (1131, 2361) and `rendezvous_server.rs` (369 … 1453) sit outside the lines this wave touched, and the new modules (`src/http_listener.rs`, `src/health_listener.rs`, `src/waiting_legs.rs`, `src/common/ws.rs`) are finding-free. Three findings the first run reported in the new code — two unused imports and a constant assertion — were fixed. |
+| Zero-leak scan of the wave diff | clean: no secrets, no absolute local paths, no private IPs or hostnames, no personal data, no AI artifacts |
+
+Check id → where it is asserted:
+
+- L1, L2, L3, L4, L5, L6 — `relay_waiting_cap::the_waiting_cap_refuses_the_leg_beyond_it`
+  and `relay_waiting_cap::the_waiting_cap_is_off_by_default` (real binaries),
+  plus `waiting_legs::tests` for the knob parsing, the admission decision and
+  the warn latch
+- T1, T2, T5 — `common::ws::tests::a_value_outside_the_range_is_not_a_value` and
+  `common::ws::tests::the_bounds_keep_the_keepalive_test_timings_valid` (unit)
+- T3 — `common::ws::tests::the_ping_ceiling_stays_below_the_silence_ceiling` (unit)
+- T4 — the start-up line `Websocket timing: …` is code, not asserted by a test
+- H1, H2, H3, H4, H5 — `health_endpoint::the_relay_answers_the_health_routes` and
+  `health_endpoint::the_rendezvous_server_answers_the_health_routes` (real
+  binaries), plus `health_listener::tests` for the route table and the answers
+- H6 — `http_listener::tests::unset_and_invalid_knobs_resolve_to_the_documented_default`
+  (the port knob `0` disables a surface, unit)
+- H7 — the two listeners are started from different knobs in
+  `relay_server.rs` and `rendezvous_server.rs`; the metrics port `0` does not
+  touch the health listener (code, plus the `METRICS_PORT=0` variant of the
+  integration test)
+- H8 — `health_listener::tests::health_answers_ok_and_readiness_follows_the_state`
+  (the bodies are exactly `ok`, `ready`, `not ready`, unit)
 
 Honest notes:
 
-- The suite ran on Linux only, as before. The host has no OpenSSL headers, so
-  the build used a user-space OpenSSL 3.0.13 prefix (`OPENSSL_DIR`); nothing
-  in the tree depends on it.
-- The lines this branch deletes from `master` still show the removed branch
-  names in a raw `git log -p`. They went out with `master`; only an added
-  line could carry a new one, and none does.
-- No UI, 3D or game surface is touched; the visual check is not applicable.
+- The suite ran on Linux (WSL) only. The build host is Windows, and the fork
+  never starts a freshly compiled listener binary there; every socket in this
+  wave was exercised in the Linux environment.
+- The waiting-leg cap bounds the registry of waiting legs. It does not bound
+  the connections that never send a relay request, and it does not bound the
+  concurrent sessions of a client that announces no ID. Both holes are stated
+  in SPEC_WALL §3 and §8.1, not solved here.
+- The warn line of a cap denial is rate-limited per denying state, not per
+  pair id, so a flood that rotates its ids stays one log line. The counter
+  `denied_total{reason="wait_cap"}` is the signal that shows the flood.
+- The health surface answers with two fixed strings. Widening its bind
+  publishes the drain state and nothing else — no counter, no address, no
+  identifier.
+- A `503` from `hbbr`'s `/readyz` takes `hbbs` out of the rotation as well
+  when both run in one pod. The shipped Kubernetes example keeps its TCP
+  probes and documents the HTTP variant; the container health check probes
+  `/healthz`, never `/readyz`.
+- The timing bounds fall back to the documented default, which is the
+  behaviour an operator had before the knobs existed. A tuned value outside
+  the range therefore reverts; the start-up log names the values in force.
+- The shared HTTP transport moved from `src/metrics_listener.rs` to
+  `src/http_listener.rs`, the metrics surface stayed in
+  `src/metrics_listener.rs` and the health surface is a new
+  `src/health_listener.rs`. The metrics endpoint keeps its rule: only
+  `GET /metrics` is served there.
+- `relay_server.rs` and `rendezvous_server.rs` stay over the file-size
+  guideline. The module split is gated on the upstream PR sync
+  (#758/#764/#765) by the roadmap, so this wave kept its changes to a few
+  call-site lines and put the new logic into fork-local modules.

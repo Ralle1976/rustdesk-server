@@ -222,7 +222,7 @@ listener at runtime (start-up config only in V1).
 | `rustdesk_relay_sessions_active` | gauge | `SESSIONS` length |
 | `rustdesk_relay_sessions_waiting` | gauge | `PEERS` length |
 | `rustdesk_relay_sessions_total` | counter | lifetime pair-ups |
-| `rustdesk_relay_sessions_denied_total` | counter | gate denials, split by a `reason` label (`quota`, `drain`, `in_use`) |
+| `rustdesk_relay_sessions_denied_total` | counter | gate denials, split by a `reason` label (`quota`, `drain`, `in_use`, `wait_cap`) |
 | `rustdesk_relay_bytes_total` | counter | lifetime relayed bytes; fed from relay-task totals (per-tick deltas plus the final task total — `USAGE` rows are cumulative per session and must not be re-added wholesale) |
 | `rustdesk_relay_history_entries` | gauge | ring length |
 | `rustdesk_relay_drain_active` | gauge | `1` while draining |
@@ -230,7 +230,7 @@ listener at runtime (start-up config only in V1).
 
 **Label discipline:** no client IDs, no pair ids, no IP addresses — labels
 stay low-cardinality and non-identifying. `reason` is the only non-`version`
-label allowed: three fixed values, non-identifying. If a future slice needs
+label allowed: four fixed values, non-identifying. If a future slice needs
 richer dimensions, it must re-pass this rule.
 
 ### 2.4b hbbs metrics endpoint (Wave 6 slice 1)
@@ -270,7 +270,9 @@ size bound, so per-peer series would be a cardinality hole; the gauge that
 followed, `rustdesk_hbbs_peers_online` (Wave 6 slice 4), is a bare count that
 identifies nobody. The listener rules stay outside `src/common/` and outside
 the upstream hunks (#758/#764/#765), so cherry-picks stay clean; since slice 2
-hbbs and hbbr share them in `src/metrics_listener.rs`.
+hbbs and hbbr share them, and since Wave 7 added a second surface, the shared
+transport lives in `src/http_listener.rs` and the surfaces in
+`src/metrics_listener.rs` and `src/health_listener.rs`.
 
 ### 2.5 Tier map
 
@@ -304,6 +306,10 @@ hbbs and hbbr share them in `src/metrics_listener.rs`.
 3. **Scraper** — `GET /metrics` is read-only, default loopback, no labels with
    identities; a wider `METRICS_BIND` is the operator's decision and the docs
    must say "put a reverse proxy with auth in front".
+4. **Probe** — the health surface (`/healthz`, `/readyz`) answers two fixed
+   strings, no counters, no addresses, no identifiers. A wider health bind
+   therefore publishes nothing an operator would have to hide; the readiness
+   state (draining or not) is an operational signal, not personal data.
 
 **Rollenmatrix (OSS single-role reality):**
 
@@ -331,14 +337,21 @@ leg socket isolation upstream provides; quota does not change it.
 
 **Accepted residual risks (documented, not fixed by Wave 5):**
 
-- Waiting-leg flood per ID (30s-bounded, upstream exposure; Tier 3 hook).
+- **Waiting-leg flood:** Wave 7 bounds the registry of waiting legs
+  (`MAX_WAITING_LEGS`, §8.1), so the flood is no longer unbounded. Two holes
+  stay open and are stated, not solved: a leg that never sends a valid relay
+  request never reaches the registry (the handshake and first-message
+  deadlines bound those connections), and the concurrent sessions of a client
+  that announces no ID are not counted by the cap — an announced-ID-less
+  client is no quota key by §2.2's decision.
 - **Targeted quota denial via announced-ID spoofing (new with quota, accepted
   for V1):** an attacker controlling both legs announces a victim's ID and
   occupies its slots — the guard becomes a targeted denial lever against
   that ID. Accepted because the cap defaults off, the attack is targeted
   rather than mass-scale, and the operator levers (`blocklist`, `kill`, cap
   tuning) remain; the Tier 3 quota-key-strategy hook (e.g. source-address
-  pinning) is the later mitigation.
+  pinning) is the later mitigation. The same argument is why the waiting-leg
+  cap of §8.1 is global and not keyed by the announced ID.
 - The pre-existing X-Real-IP/X-Forwarded-For trust on the WebSocket port
   (upstream issue #634) — quota keys are IDs, not IPs, so it does not add a
   new bypass.
@@ -460,3 +473,104 @@ deadline, so an idle but alive client reconnected in a loop
   longer be pinged and keeps the plain read deadline.
 
 The checks are W1–W9 in `docs/ACCEPTANCE_TESTS.md`.
+
+---
+
+## 8. Wave 7 — bounded abuse surface, bounded timings, a health surface
+
+Wave 7 closes three open gaps of the Wave 6 handover: the abuse surface
+beyond the pair gate, the unbounded websocket timings, and the missing
+application-level health signal. All three are operator-facing and ship with
+their own checks.
+
+### 8.1 The waiting-leg cap
+
+A relay leg that arrives without a partner is parked in the waiting registry
+until its counterpart shows up or its 30 s waiter deadline passes. Nothing
+bounded that registry: a client that opened legs and never completed a relay
+request filled it.
+
+- **The cap is global, not per announced client ID.** The announced ID is
+  attacker-chosen text, so a per-ID cap is bypassed by rotating IDs; the same
+  argument rules out the source address, because the relay trusts the
+  forwarded headers for the blocklist (upstream #634), so an address is
+  spoofable too. A global cap bounds the registry itself and cannot be
+  bypassed.
+- **The gate runs at park time**, between the drain gate and the pair-id gate:
+  a refusal during a drain counts as `drain` (§2.2), and a leg that names the
+  pair id of a live session is still refused as `in_use`. The count comes from
+  the `PEERS` guard the park path already holds, so no second lock is taken
+  and the check and the insert stay in one critical section.
+- **A refused leg is closed at once** and counted as
+  `rustdesk_relay_sessions_denied_total{reason="wait_cap"}`.
+- **One warn line per denying state, not per pair id.** The per-pair-id
+  fingerprint of §3 is right for a quota denial of one id; a flood rotates its
+  ids, so the cap denial has its own latch that is re-armed when a leg parks
+  again. A flood therefore stays one log line and one counter.
+- **The operator surface is the console.** `waitcap` answers the cap and the
+  legs waiting under it; `waitcap <n>` sets the cap live (`0..=65535`, `0` =
+  unlimited) and answers the same state. An invalid argument answers the
+  current state unchanged (§2.3). The start-up knob `MAX_WAITING_LEGS` sets
+  the same value; `0` keeps the upstream behaviour.
+- **What the cap does not bound** (stated, not solved): a leg that never
+  sends a valid relay request never reaches the registry, and the concurrent
+  sessions of a client that announces no ID are not counted here — the
+  announced-ID-less client is no quota key by §2.2's decision. A global
+  session cap is a later hook.
+
+### 8.2 Bounds for the websocket timings
+
+The three timing knobs of §7 accepted any positive number of milliseconds:
+`WS_PING_INTERVAL_MS=1` probed every millisecond, and a huge interval raised
+the silence deadline with it, which silently switched the half-open cleanup
+off.
+
+- **Accepted ranges** (milliseconds, inclusive): `WS_PING_INTERVAL_MS`
+  `100..=60000`, `WS_SILENCE_TIMEOUT_MS` and `WS_HANDSHAKE_TIMEOUT_MS`
+  `100..=300000`.
+- **A value outside the range is not a value**: it falls back to the
+  documented default with one `warn` line, exactly like every other knob of
+  this fork. The start-up log names the three values in force, so a value
+  that fell back is visible there too.
+- **The invariant**: the silence deadline is raised to twice the ping
+  interval, so the ping ceiling must stay below the silence ceiling
+  (`60000 * 2 <= 300000`). A unit test pins it, so a later change that breaks
+  it fails instead of silently pushing the silence deadline out of range.
+- **The floor is deliberately low** (`100` ms): it rules out the millisecond
+  values that turn every leg into a ping generator, and it keeps the
+  keepalive checks runnable in seconds.
+
+### 8.3 The health surface
+
+Until now no shipped deployment surface had an application-level health
+signal: the container healthcheck asked the init system whether the process
+ran, the Kubernetes example probed a TCP port, the systemd units had no
+watchdog. Wave 7 adds a surface both servers answer.
+
+- **A listener of its own**, not a route on the metrics listener. Two reasons:
+  `METRICS_PORT=0` would take the health routes with it, and the only way to
+  reach a route on the metrics listener from outside the host is to widen the
+  metrics bind — which publishes the unauthenticated exposition with it. The
+  health surface publishes two fixed strings and nothing else.
+- **Routes.** `GET /healthz` → `200` + `ok` while the process serves;
+  `GET /readyz` → `200` + `ready`, or `503` + `not ready` while `hbbr`
+  drains. Every other method or path → `404`, exactly as on the metrics
+  surface.
+- **The same transport rules** as the metrics endpoint: one request per
+  connection, 2 KiB request head, 10 s read deadline, at most 8 concurrent
+  connections, fail-soft bind, loopback by default. The metrics endpoint
+  keeps its own rule: only `GET /metrics` is served there.
+- **Knobs.** `HEALTH_PORT` (`21122`) / `HEALTH_BIND` for `hbbr`,
+  `HBBS_HEALTH_PORT` (`21123`) / `HBBS_HEALTH_BIND` for `hbbs`. Port `0`
+  disables the surface and wins over the bind address; an invalid value
+  falls back to the documented default with one `warn` line.
+- **The readiness state is a process-global** (the Wave 6 slice-4 pattern):
+  the relay clears it when the drain mode goes on and sets it when it goes
+  off. `hbbs` has no drain mode and is always ready.
+- **The shared-pod caveat is part of the contract**: `hbbs` and `hbbr` in one
+  pod share one readiness, so a `503` from `hbbr`'s `/readyz` takes `hbbs`
+  out of the rotation too. The shipped Kubernetes example probes
+  `/healthz`; `/readyz` is for a deployment that runs one server per pod.
+
+The checks are L1–L6 (waiting-leg cap), T1–T5 (timing bounds) and H1–H8
+(health surface) in `docs/ACCEPTANCE_TESTS.md`.

@@ -31,14 +31,17 @@ frontend, no extra service:
 | `hbbr` console | `quota [pairs-per-id]` (`q`), `MAX_SESSIONS_PER_ID` | caps concurrent pairs per announced client ID |
 | `hbbr` console | `drain [on\|off]` (`d`) | maintenance mode: no new legs, no new pairs |
 | `hbbr` console | `history [n\|clear]` (`hy`) | finished sessions, bounded ring |
+| `hbbr` console | `waitcap [legs]` (`wc`), `MAX_WAITING_LEGS` | caps the legs that wait for their counterpart |
 | `hbbr` | `GET /metrics` (port 21120) | `rustdesk_relay_*` gauges and counters |
 | `hbbr` | `AUDIT_SINK_FILE` | one JSON line per finished relay session |
 | `hbbs` console | `aur Y\|N` (`always-use-relay`) | forces relay mode at runtime |
 | `hbbs` | `GET /metrics` (port 21121) | `rustdesk_hbbs_*` gauges and counters |
+| `hbbr`, `hbbs` | `GET /healthz`, `GET /readyz` (ports 21122/21123) | liveness and readiness for probes and orchestrators |
 
 The relay console shares the relay port on loopback
 (`printf 'sessions' | nc 127.0.0.1 21117`); the `hbbs` console listens one
-port below `PORT`. Both metrics listeners are loopback-only by default.
+port below `PORT`. Both metrics listeners and both health listeners are
+loopback-only by default.
 A second pair announcing the pair id of a live session is refused
 (`rustdesk_relay_sessions_denied_total{reason="in_use"}`), and a console
 token that is no command answers `unknown command: <token>` instead of

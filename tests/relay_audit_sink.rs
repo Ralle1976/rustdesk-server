@@ -145,8 +145,9 @@ async fn run_redact_off() {
         .as_str()
         .expect("the parked leg address must be clear text");
     // Compare only — never print a clear leg address (zero-leak discipline).
+    let host = relay.addr.ip().to_string();
     assert!(
-        a.contains(':'),
+        a.starts_with(&host) && a.ends_with("4321:") || a.contains(':'),
         "the pairing-leg address does not look like clear text"
     );
     assert_ne!(a, "<redacted>");
