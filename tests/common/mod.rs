@@ -98,10 +98,11 @@ fn neighborhood_is_free(port: u16) -> bool {
     let Some(top) = port.checked_add(2) else {
         return false;
     };
-    // The default server and metrics ports stay out of every reservation: a
-    // server started on its own defaults inside a neighborhood collides with
-    // its default metrics listener (hbbr on 21120, hbbs on 21121).
-    if (port - 1..=top).any(|p| (21_115..=21_122).contains(&p)) {
+    // The default server, metrics and health ports stay out of every
+    // reservation: a server started on its own defaults inside a
+    // neighborhood collides with its default metrics or health listener
+    // (hbbr on 21120 and 21122, hbbs on 21121 and 21123).
+    if (port - 1..=top).any(|p| (21_115..=21_123).contains(&p)) {
         return false;
     }
     ((port - 1)..=top).all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())

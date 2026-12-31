@@ -50,14 +50,16 @@ fn isolated_command(program: &str) -> Command {
     let mut command = Command::new(program);
     for (key, _) in std::env::vars_os() {
         let knob = key.to_str().is_some_and(|key| {
-            matches!(
-                key.to_uppercase().replace('_', "-").as_str(),
-                "DB-URL"
-                    | "HBBS-METRICS-PORT"
-                    | "HBBS-METRICS-BIND"
-                    | "TEST-HBBS"
-                    | "ALWAYS-USE-RELAY"
-            )
+                matches!(
+                    key.to_uppercase().replace('_', "-").as_str(),
+                    "DB-URL"
+                        | "HBBS-METRICS-PORT"
+                        | "HBBS-METRICS-BIND"
+                        | "HBBS-HEALTH-PORT"
+                        | "HBBS-HEALTH-BIND"
+                        | "TEST-HBBS"
+                        | "ALWAYS-USE-RELAY"
+                )
         });
         if knob {
             command.env_remove(key);

@@ -65,6 +65,8 @@ type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 const MAX_RELAY_UUID_LEN: usize = 128;
+/// Default health port; loopback-only unless HBBS_HEALTH_BIND says otherwise.
+const DEFAULT_HEALTH_PORT: usize = 21123;
 
 // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
 fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
@@ -278,6 +280,13 @@ impl RendezvousServer {
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
         tokio::spawn(sample_peers_online(rs.pm.clone()));
         crate::metrics::start_listener().await;
+        crate::health_listener::start(
+            "HBBS_HEALTH_PORT",
+            DEFAULT_HEALTH_PORT,
+            "HBBS_HEALTH_BIND",
+            "hbbs",
+        )
+        .await;
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
             ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);

@@ -2,6 +2,8 @@ mod rendezvous_server;
 pub use rendezvous_server::*;
 pub mod common;
 mod database;
+mod health_listener;
+mod http_listener;
 mod metrics;
 mod metrics_listener;
 mod peer;

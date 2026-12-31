@@ -20,8 +20,8 @@ operator experience. (A future web console, if ever built, must re-pass the
 
 - **Command grammar:** `bare command` queries, `command <arg>` sets — with a
   long name plus a short alias, and every command listed in `h` help. New
-  commands follow it exactly (`quota(q)`, `drain(d)`, `history(hy)`;
-  existing style: `tb`, `sb`, `sessions(s)`, `kill(k)`).
+  commands follow it exactly (`quota(q)`, `drain(d)`, `history(hy)`,
+  `waitcap(wc)`; existing style: `tb`, `sb`, `sessions(s)`, `kill(k)`).
 - **Answers:** exactly one response per command connection. Query answers
   are value lines or stable line lists. Wave 5 commands answer setters like
   their bare query (`drain on` answers `DRAINING: on`) — a deliberate fork
@@ -69,6 +69,20 @@ operator experience. (A future web console, if ever built, must re-pass the
 - **Exposition correctness:** every line LF-terminated with a final LF;
   label values escaped (`\`, `"` and newline); only `GET /metrics` returns
   200; anything else 404 + close.
+
+## Health surface contract
+
+- A listener of its own, loopback by default (`HEALTH_PORT` /
+  `HBBS_HEALTH_PORT`), independent of the metrics listener: switching the
+  metrics off keeps the health routes reachable.
+- `GET /healthz` → `200` + `ok`: the process serves. `GET /readyz` → `200` +
+  `ready`, or `503` + `not ready` while `hbbr` drains. Every other method or
+  path → `404` + close.
+- The same transport hardening as the metrics endpoint: one request per
+  connection, 2 KiB request head, 10 s read deadline, at most 8 concurrent
+  connections, fail-soft bind.
+- The answers carry no counter, no address, no identifier — widening the bind
+  publishes two fixed strings and nothing else.
 
 ## Audit file contract
 
