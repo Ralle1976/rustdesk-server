@@ -17,38 +17,82 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_PING_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_SILENCE_TIMEOUT_MS: u64 = 30_000;
 
+/// Bounds for the three timing knobs (SPEC_WALL §8.2). A value outside the
+/// range is not a value: it falls back to the documented default with one
+/// warn line, like every other invalid knob in this fork.
+const MIN_KNOB_MS: u64 = 100;
+/// The silence deadline is raised to twice the ping interval, so the ping
+/// interval must stay far below the silence ceiling — otherwise a huge
+/// interval silently switches the half-open cleanup off.
+const MAX_PING_INTERVAL_MS: u64 = 60_000;
+/// The longest half-open leg the relay keeps, and the longest pre-upgrade
+/// wait the slowloris guard allows.
+const MAX_TIMEOUT_MS: u64 = 300_000;
+
 static HANDSHAKE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_HANDSHAKE_TIMEOUT_MS);
 static PING_INTERVAL_MS: AtomicU64 = AtomicU64::new(DEFAULT_PING_INTERVAL_MS);
 static SILENCE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_SILENCE_TIMEOUT_MS);
 
-/// Reads the websocket timing knobs once at start-up; an unparseable value
-/// keeps the documented default with one warn line.
+/// Reads the websocket timing knobs once at start-up; an unparseable or
+/// out-of-range value keeps the documented default with one warn line.
 pub fn load_from_env() {
-    let ping = env_ms("WS_PING_INTERVAL_MS", DEFAULT_PING_INTERVAL_MS);
-    let silence = env_ms("WS_SILENCE_TIMEOUT_MS", DEFAULT_SILENCE_TIMEOUT_MS);
+    let ping = env_ms(
+        "WS_PING_INTERVAL_MS",
+        DEFAULT_PING_INTERVAL_MS,
+        (MIN_KNOB_MS, MAX_PING_INTERVAL_MS),
+    );
+    let silence = env_ms(
+        "WS_SILENCE_TIMEOUT_MS",
+        DEFAULT_SILENCE_TIMEOUT_MS,
+        (MIN_KNOB_MS, MAX_TIMEOUT_MS),
+    );
     let clamped = clamp_silence(ping, silence);
     if clamped != silence {
         log::warn!("WS_SILENCE_TIMEOUT_MS={silence} is below twice WS_PING_INTERVAL_MS={ping}, using {clamped}");
     }
     HANDSHAKE_TIMEOUT_MS.store(
-        env_ms("WS_HANDSHAKE_TIMEOUT_MS", DEFAULT_HANDSHAKE_TIMEOUT_MS),
+        env_ms(
+            "WS_HANDSHAKE_TIMEOUT_MS",
+            DEFAULT_HANDSHAKE_TIMEOUT_MS,
+            (MIN_KNOB_MS, MAX_TIMEOUT_MS),
+        ),
         Ordering::SeqCst,
     );
     PING_INTERVAL_MS.store(ping, Ordering::SeqCst);
     SILENCE_TIMEOUT_MS.store(clamped, Ordering::SeqCst);
+    // The applied values are named, so a value that fell back to the default
+    // is visible in the log and not only in the warn line above.
+    log::info!(
+        "Websocket timing: handshake {} ms, ping {} ms, silence {} ms",
+        HANDSHAKE_TIMEOUT_MS.load(Ordering::SeqCst),
+        ping,
+        clamped
+    );
 }
 
-fn env_ms(name: &str, default: u64) -> u64 {
-    match get_arg_opt(name) {
-        None => default,
-        Some(raw) => match parse_ms(&raw) {
-            Some(value) => value,
-            None => {
-                log::warn!("Invalid {name}={raw}, falling back to the default {default}");
-                default
-            }
-        },
+fn env_ms(name: &str, default: u64, range: (u64, u64)) -> u64 {
+    knob_ms(name, get_arg_opt(name).as_deref(), default, range)
+}
+
+/// One knob value: unset keeps the default silently, an unparseable value
+/// and a value outside the range fall back to the default with one warn line.
+fn knob_ms(name: &str, raw: Option<&str>, default: u64, range: (u64, u64)) -> u64 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    let Some(value) = parse_ms(raw) else {
+        log::warn!("Invalid {name}={raw}, falling back to the default {default}");
+        return default;
+    };
+    if value < range.0 || value > range.1 {
+        log::warn!(
+            "Out of range {name}={raw} (allowed {}..={} ms), falling back to the default {default}",
+            range.0,
+            range.1
+        );
+        return default;
     }
+    value
 }
 
 /// A positive number of milliseconds; zero and anything else is not a value.
@@ -110,45 +154,4 @@ impl Default for Liveness {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hbb_common::tokio;
-
-    #[test]
-    fn parse_ms_keeps_positive_values_and_rejects_everything_else() {
-        assert_eq!(parse_ms("1"), Some(1));
-        assert_eq!(parse_ms("15000"), Some(15_000));
-        for raw in ["0", "", "-1", "1.5", "15s", " 15000", "18446744073709551616"] {
-            assert_eq!(parse_ms(raw), None, "{raw:?} must fall back to the default");
-        }
-    }
-
-    #[test]
-    fn clamp_silence_raises_a_short_timeout_and_keeps_a_long_one() {
-        assert_eq!(clamp_silence(15_000, 10_000), 30_000);
-        assert_eq!(clamp_silence(15_000, 30_000), 30_000);
-        assert_eq!(clamp_silence(15_000, 45_000), 45_000);
-    }
-
-    #[test]
-    fn clamp_silence_does_not_wrap_on_a_huge_ping_interval() {
-        assert_eq!(clamp_silence(1 << 63, 30_000), u64::MAX);
-        assert_eq!(clamp_silence(u64::MAX, 30_000), u64::MAX);
-    }
-
-    // The saturated clamp only helps if the interval also survives the
-    // runtime: a far-future probe must neither fire nor panic.
-    #[tokio::test]
-    async fn a_huge_interval_neither_fires_nor_panics() {
-        PING_INTERVAL_MS.store(u64::MAX, Ordering::SeqCst);
-        SILENCE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
-        let liveness = Liveness::default();
-        assert!(!liveness.is_dead());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), liveness.tick())
-                .await
-                .is_err(),
-            "a u64::MAX ping interval must not tick within 50 ms"
-        );
-    }
-}
+mod tests;

@@ -53,6 +53,8 @@ in the inherited process environment.
 | `DISABLE_UPDATE_CHECK` 🅴 | *(none)* | unset (check enabled) | `1` / `true` / `yes` (case-insensitive) switches off the start-up and daily version check against the RustDesk update API and logs one `info` line at start-up. Anything else — including `0`, `false` and unset — keeps upstream behaviour (check enabled). |
 | `HBBS_METRICS_PORT` 🅴 | *(none)* | `21121` | Port of the read‑only metrics listener, which serves `GET /metrics` in Prometheus text format 0.0.4. `0` disables the listener regardless of `HBBS_METRICS_BIND`. An unparseable or out‑of‑range value falls back to `21121`. |
 | `HBBS_METRICS_BIND` 🅴 | *(none)* | `127.0.0.1` | Bind address of the metrics listener. The default keeps it loopback‑only; widening it is an explicit operator decision — put a reverse proxy with authentication in front. An unparseable value falls back to loopback. |
+| `HBBS_HEALTH_PORT` 🅴 | *(none)* | `21123` | Port of the read‑only health listener, which serves `GET /healthz` and `GET /readyz`. `0` disables the listener regardless of `HBBS_HEALTH_BIND`. An unparseable or out‑of‑range value falls back to `21123`. |
+| `HBBS_HEALTH_BIND` 🅴 | *(none)* | `127.0.0.1` | Bind address of the health listener. The default keeps it loopback‑only; widening it publishes two fixed strings and nothing else — no counters, no identifiers. An unparseable value falls back to loopback. |
 
 🅴 = set through the inherited process environment.
 
@@ -124,9 +126,12 @@ cannot be changed at runtime except where noted.
 | Variable | Default | Description |
 |---|---|---|
 | `MAX_SESSIONS_PER_ID` | `0` | Concurrent relay‑pair cap per announced client ID (`0..=65535`). `0` disables the quota gate and keeps upstream behaviour. The cap gates new pair‑ups only — lowering it never cuts live sessions. A pair leg that announces an over‑512‑byte ID is refused (counted denial). A leg that announces no ID at all — the first‑party controlled leg does exactly that — is no quota key: it neither counts nor refuses the pair. |
+| `MAX_WAITING_LEGS` | `0` | Concurrent cap on the legs that wait for their counterpart (`0..=65535`). `0` disables the cap and keeps upstream behaviour. A leg that arrives while the cap is reached is closed at once and counted (`denied_total{reason="wait_cap"}`). The cap counts the legs parked in the relay, not the connections that have not sent a relay request yet; it can also be changed at runtime with the `waitcap` console command. |
 | `HISTORY_CAPACITY` | `512` | Number of finished sessions kept in the in‑memory history ring (`0..=65535`). `0` disables recording. The ring is memory‑only and resets on restart. |
 | `METRICS_PORT` | `21120` | Port of the read‑only metrics listener. `0` disables the listener regardless of `METRICS_BIND`. An unparseable or out‑of‑range value falls back to `21120`. |
 | `METRICS_BIND` | `127.0.0.1` | Bind address of the metrics listener. The default keeps it loopback‑only; widening it is an explicit operator decision — put a reverse proxy with authentication in front. An unparseable value falls back to loopback. |
+| `HEALTH_PORT` | `21122` | Port of the read‑only health listener, which serves `GET /healthz` and `GET /readyz`. `0` disables the listener regardless of `HEALTH_BIND`. An unparseable or out‑of‑range value falls back to `21122`. The listener is independent of the metrics listener: switching the metrics off keeps the health routes reachable. |
+| `HEALTH_BIND` | `127.0.0.1` | Bind address of the health listener. The default keeps it loopback‑only; widening it publishes two fixed strings and nothing else — no counters, no identifiers. An unparseable value falls back to loopback. |
 | `AUDIT_SINK_FILE` | *(unset)* | Path of the JSONL audit file. Unset or empty keeps the relay memory‑only (upstream behaviour). One JSON object per finished session is appended; a created file gets owner‑only permissions (0600). Rotation works by a plain move/delete while running — the next record recreates the file. Relative paths resolve against the working directory. |
 | `AUDIT_SINK_REDACT` | `on` | Redaction policy for the audit file: `on` (default) writes `<redacted>` for both leg addresses (IPs are personal data); `off` writes the clear addresses — an explicit operator decision, the file then carries IPs indefinitely, erasure is deleting the file. Any other value falls back to `on` with one `warn`. Setting it without `AUDIT_SINK_FILE` logs a `warn` (the sink stays disabled). |
 
@@ -168,17 +173,39 @@ The metrics listener serves `GET /metrics` in Prometheus text format 0.0.4
 `404`, one request per connection. If the port is already in use the relay
 keeps serving without metrics and logs one `warn`.
 
+### The health listener (hbbs and hbbr)
+
+Both binaries serve two fixed routes on a listener of their own:
+
+| Route | Answer | Meaning |
+|---|---|---|
+| `GET /healthz` | `200` + `ok` | The process serves. It answers while the relay drains — a draining relay still relays the sessions it has. |
+| `GET /readyz` | `200` + `ready` | The server accepts new work. `hbbr` answers `503` + `not ready` while it drains (no new pairs, no new waiting legs); `hbbs` has no drain mode and is always ready. |
+
+Every other method or path gets a `404`, one request per connection, the same
+hardening as the metrics listener (2 KiB request head, 10 s read deadline, at
+most 8 concurrent connections). The listener binds loopback by default; a wider
+bind publishes two fixed strings and nothing else — no counters, no addresses,
+no identifiers — so it can be opened to a kubelet probe without exposing the
+metrics exposition.
+
+> **Shared pod:** `hbbs` and `hbbr` in one pod share one readiness. A `503`
+> from `hbbr`'s `/readyz` therefore takes `hbbs` out of the rotation as well.
+> Use `/healthz` for the probe, or run the two servers in separate pods.
+
 ### WebSocket keepalive (hbbs and hbbr)
 
 Both binaries apply the same three knobs to their WebSocket listeners (`hbbs`
-`PORT+2`, `hbbr` `PORT+2`). They are read once at start-up; an unparseable or
-zero value falls back to the documented default with one `warn` line.
+`PORT+2`, `hbbr` `PORT+2`). They are read once at start-up; an unparseable,
+zero or out-of-range value falls back to the documented default with one `warn`
+line. The start-up log names the three values in force, so a value that fell
+back to the default is visible there too.
 
-| Variable | Default | Description |
-|---|---|---|
-| `WS_HANDSHAKE_TIMEOUT_MS` | `30000` | Deadline for completing the WebSocket upgrade. A connection that never upgrades is closed after this, which keeps the slowloris guard in front of the handshake. |
-| `WS_PING_INTERVAL_MS` | `15000` | How often an idle post-handshake WebSocket leg is probed with a ping. |
-| `WS_SILENCE_TIMEOUT_MS` | `30000` | A post-handshake WebSocket leg that sends nothing at all — not even a pong — for this long is closed. Any inbound frame, control frames included, resets the window. A value below twice `WS_PING_INTERVAL_MS` is raised to it. |
+| Variable | Default | Accepted range | Description |
+|---|---|---|---|
+| `WS_HANDSHAKE_TIMEOUT_MS` | `30000` | `100..=300000` | Deadline for completing the WebSocket upgrade. A connection that never upgrades is closed after this, which keeps the slowloris guard in front of the handshake. |
+| `WS_PING_INTERVAL_MS` | `15000` | `100..=60000` | How often an idle post-handshake WebSocket leg is probed with a ping. The upper bound keeps the silence deadline (twice the interval) inside its own range — an unbounded interval would silently switch the half-open cleanup off. |
+| `WS_SILENCE_TIMEOUT_MS` | `30000` | `100..=300000` | A post-handshake WebSocket leg that sends nothing at all — not even a pong — for this long is closed. Any inbound frame, control frames included, resets the window. A value below twice `WS_PING_INTERVAL_MS` is raised to it. |
 
 An idle but alive leg is no longer closed after 30s
 ([#704](https://github.com/rustdesk/rustdesk-server/issues/704)): it is pinged
@@ -249,6 +276,11 @@ arguments:
   as `<uuid>: <a> <-> <b>, <n>s <x.xx>MB, <reason>, <id_a> <-> <id_b>` where
   the reason is `closed`, `killed` or `error`. `history <n>` changes the row
   count, `history clear` wipes the ring (`cleared`).
+* `waitcap` (short `wc`) — prints `waiting cap: <n>` and `waiting legs: <n>`,
+  the cap on the legs that wait for their counterpart and how many wait under
+  it. `waitcap <n>` sets the cap live (`0..=65535`); `0` disables it. A leg
+  that arrives while the cap is reached is closed and counted in
+  `denied_total{reason="wait_cap"}`.
 
 Use the corresponding configured ports if you changed `PORT`.
 
@@ -395,6 +427,8 @@ ExecStart=/usr/bin/hbbs
 | 21119 | TCP | hbbr | WebSocket relay (`hbbr PORT+2`) |
 | 21120 | TCP | hbbr | Metrics (`METRICS_PORT`), loopback only by default — no firewall opening needed |
 | 21121 | TCP | hbbs | Metrics (`HBBS_METRICS_PORT`), loopback only by default — no firewall opening needed |
+| 21122 | TCP | hbbr | Health (`HEALTH_PORT`), loopback only by default — no firewall opening needed |
+| 21123 | TCP | hbbs | Health (`HBBS_HEALTH_PORT`), loopback only by default — no firewall opening needed |
 
 Ports 21118/21119 are only needed for the web client; you can omit them
 otherwise.

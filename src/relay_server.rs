@@ -21,6 +21,7 @@ use hbb_common::{
 };
 use sodiumoxide::crypto::sign;
 use crate::audit_sink::{self, AuditRecord};
+use crate::waiting_legs;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::prelude::*,
@@ -131,6 +132,8 @@ lazy_static::lazy_static! {
 const DEFAULT_HISTORY_CAPACITY: usize = 512;
 /// Default metrics port; loopback-only unless METRICS_BIND says otherwise.
 const DEFAULT_METRICS_PORT: usize = 21120;
+/// Default health port; loopback-only unless HEALTH_BIND says otherwise.
+const DEFAULT_HEALTH_PORT: usize = 21122;
 
 /// Concurrent-pair cap per announced client ID; `0` disables the quota gate
 /// and keeps pair-ups upstream-unchanged (SPEC_WALL §2.1).
@@ -201,6 +204,7 @@ pub async fn start_with_bind(
         env_capacity("HISTORY_CAPACITY", DEFAULT_HISTORY_CAPACITY),
         Ordering::SeqCst,
     );
+    waiting_legs::load_from_env();
     // The audit sink is start-up config too (Wave 6): unset keeps the relay
     // memory-only, and a set AUDIT_SINK_REDACT without a file is a
     // misconfiguration that must not fail silently.
@@ -209,6 +213,7 @@ pub async fn start_with_bind(
         None => audit_sink::warn_misconfigured_env(),
     }
     start_metrics_listener().await;
+    start_health_listener().await;
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -559,6 +564,24 @@ async fn quota_view(cap: usize) -> String {
     res
 }
 
+/// The `waitcap [legs]` reply: the cap in force and the legs waiting under
+/// it. `0` as the cap means unlimited.
+async fn waitcap_view() -> String {
+    format!(
+        "waiting cap: {}\nwaiting legs: {}\n",
+        waiting_legs::cap(),
+        PEERS.lock().await.len()
+    )
+}
+
+/// Drain mode is process-local; the health surface publishes the same state,
+/// so a readiness probe sees that the relay takes no new sessions (SPEC_WALL
+/// §8.3).
+fn set_draining(draining: bool) {
+    DRAINING.store(draining, Ordering::SeqCst);
+    crate::health_listener::set_ready(!draining);
+}
+
 /// Appends one finished session to the ring, newest first, evicting the oldest
 /// beyond the capacity (SPEC_WALL §2.1/§2.3).
 async fn record_history(entry: HistoryEntry) {
@@ -611,6 +634,19 @@ async fn start_metrics_listener() {
     .await;
 }
 
+/// Starts the health listener described in SPEC_WALL §8.3. It is a listener
+/// of its own: the readiness routes must stay reachable even when the
+/// metrics endpoint is switched off.
+async fn start_health_listener() {
+    crate::health_listener::start(
+        "HEALTH_PORT",
+        DEFAULT_HEALTH_PORT,
+        "HEALTH_BIND",
+        "the relay",
+    )
+    .await;
+}
+
 fn escape_label(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -636,6 +672,7 @@ async fn build_metrics() -> String {
     let denied_quota = SESSIONS_DENIED_QUOTA.load(Ordering::SeqCst);
     let denied_drain = SESSIONS_DENIED_DRAIN.load(Ordering::SeqCst);
     let denied_in_use = SESSIONS_DENIED_IN_USE.load(Ordering::SeqCst);
+    let denied_wait_cap = waiting_legs::denials();
     let bytes_total = RELAYED_BITS_TOTAL.load(Ordering::SeqCst) / 8;
     let drain_active = u8::from(DRAINING.load(Ordering::SeqCst));
     let mut res = String::new();
@@ -661,6 +698,10 @@ async fn build_metrics() -> String {
     let _ = writeln!(
         res,
         "rustdesk_relay_sessions_denied_total{{reason=\"in_use\"}} {denied_in_use}"
+    );
+    let _ = writeln!(
+        res,
+        "rustdesk_relay_sessions_denied_total{{reason=\"wait_cap\"}} {denied_wait_cap}"
     );
     let _ = writeln!(res, "# HELP rustdesk_relay_bytes_total Lifetime relayed bytes.");
     let _ = writeln!(res, "# TYPE rustdesk_relay_bytes_total counter");
@@ -706,6 +747,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 "quota(q) [pairs-per-id]",
                 "drain(d) [on|off]",
                 "history(hy) [n|clear]",
+                "waitcap(wc) [legs]",
             ]
             .join("\n")
                 + "\n"
@@ -929,8 +971,8 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
         }
         Some("drain" | "d") => {
             match fds.next() {
-                Some("on") => DRAINING.store(true, Ordering::SeqCst),
-                Some("off") => DRAINING.store(false, Ordering::SeqCst),
+                Some("on") => set_draining(true),
+                Some("off") => set_draining(false),
                 // Anything else leaves the flag as it is and still answers the
                 // current state (fork definite-answer convention, D7).
                 _ => {}
@@ -943,6 +985,20 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                     "off"
                 }
             );
+        }
+        Some("waitcap" | "wc") => {
+            match fds.next() {
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n <= waiting_legs::MAX_CAP => {
+                        waiting_legs::set_cap(n);
+                        res = waitcap_view().await;
+                    }
+                    // Invalid or out of range answers the current state
+                    // unchanged (fork definite-answer convention, Q6).
+                    _ => res = waitcap_view().await,
+                },
+                None => res = waitcap_view().await,
+            }
         }
         Some("history" | "hy") => {
             match fds.next() {
@@ -1265,6 +1321,26 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             }
                             return;
                         }
+                        // Waiting-leg cap (SPEC_WALL §8.1): the registry of
+                        // waiting legs is bounded, so a client that opens legs
+                        // without completing a relay request cannot fill it.
+                        // The count comes from the guard this path already
+                        // holds, so no second lock is taken and the check and
+                        // the insert stay in one critical section. Checked
+                        // after the drain gate, so a refusal during a drain
+                        // counts as `drain` (Q9).
+                        if !waiting_legs::admits(peers.len()) {
+                            drop(peers);
+                            waiting_legs::count_denial();
+                            if waiting_legs::warn_due() {
+                                log::warn!(
+                                    "Refused waiting leg {} from {}: waiting cap reached",
+                                    log_uuid,
+                                    addr
+                                );
+                            }
+                            return;
+                        }
                         // Pair-id gate at park time (SPEC_WALL §2.2): a live
                         // session owns its pair id until it ends. First-party
                         // clients draw one fresh UUID per session and announce
@@ -1291,6 +1367,9 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             (generation.clone(), addr, Box::new(stream), rf.id.clone()),
                         );
                         drop(peers);
+                        // A leg parked again: the cap is no longer reached, so
+                        // the next flood warns again (SPEC_WALL §8.1).
+                        waiting_legs::rearm_warn();
                         sleep(30.).await;
                         expire_waiter(&mut *PEERS.lock().await, &rf.uuid, &generation);
                     }

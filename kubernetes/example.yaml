@@ -14,6 +14,26 @@ spec:
       labels:
         app: rustdesk
     spec:
+      # The probes below are TCP checks, so they work with the upstream image
+      # as well. The fork's binaries also answer an application-level health
+      # route: `GET /healthz` while the server serves, `GET /readyz` while it
+      # accepts new work (503 while hbbr drains). To use them, bind the health
+      # port to the pod address and probe it over HTTP:
+      #
+      #   env:
+      #     - name: HBBS_HEALTH_BIND
+      #       value: "0.0.0.0"
+      #   ports:
+      #     - containerPort: 21123
+      #   readinessProbe:
+      #     httpGet:
+      #       path: /healthz
+      #       port: 21123
+      #
+      # Keep the liveness probe on the server's own port: the health listener
+      # is auxiliary and binds fail-soft, so it must not decide a restart.
+      # Use /readyz instead of /healthz only when hbbr runs in its own pod —
+      # hbbs and hbbr share one readiness in a shared pod.
       containers:
         # id Server (HBBS)
         - name: hbbs
